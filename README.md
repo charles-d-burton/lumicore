@@ -44,8 +44,9 @@ Tune all filter parameters anytime under **Settings → Devices & Services → L
 
 ### 2. LumiCore Studio (16×20 Zone Editor)
 Open **Settings → Apps → LumiCore → Open Web UI** (or enable **Show in sidebar**):
-- Select any FP2 sensor to view its live 16×20 grid, zones, and settings (`Sensitivity`, `Approach Distance`, `AI Person Detection`, `AI Learning`, `Backup Zones`).
-- Click any zone (or **+ New Zone**) to **click and drag** on the grid to paint or erase cells. LumiCore automatically saves a timestamped JSON backup before every zone edit or deletion.
+- Matches Home Assistant's native **Light and Dark** themes automatically and adapts cleanly to phones & tablets (with touch-drag zone painting and an **Expand** toggle for larger cells).
+- Select any FP2 sensor to watch smooth live radar target movement on its 16×20 grid and adjust settings (`Sensitivity`, `Approach Distance`, `AI Person Detection`, `AI Learning`, `Backup Zones`).
+- Click any zone (or **+ New Zone**) to click/drag cells to paint or erase. LumiCore automatically saves a timestamped JSON backup before every zone edit or deletion.
 
 ### 3. HomeKit ↔ Aqara Zone Auto-Correlation
 HomeKit exposes FP2 zones as generic occupancy sensors without Aqara's zone names. LumiCore automatically correlates them over time:
@@ -53,9 +54,17 @@ HomeKit exposes FP2 zones as generic occupancy sensors without Aqara's zone name
 - Once linked, renaming a zone in **LumiCore Studio** can automatically update the correlated HomeKit entity's **display name** in Home Assistant — **without changing its `entity_id`**, so none of your automations break.
 
 ### 4. Auto-Door Discovery & Cross-Room Portals
-LumiCore watches real walking tracks (ignoring stationary reflections and ignored pet zones) to learn where your doorways are:
-- Tracks where walks consistently **begin** (entries) and **end** (exits), and boosts confidence whenever a track exits one FP2 and enters another room's FP2 within a few seconds (**cross-room handoff portals**).
-- Toggle **Door Heatmap** in LumiCore Studio to visualize learned doorways on the 16×20 grid and click **Apply** to write them directly as Aqara **Entrance/Exit** zones (`regionType: 2`).
+Instead of manually guessing which grid squares line up with a hallway or doorway, LumiCore passively learns doorway locations from your normal walking patterns over time:
+- **Velocity-Gated Walks & Lag Projection:** Only tracks where someone is actively walking (`≥ 1.4` blocks of movement in the entry/exit window) are counted — static ghosts and mid-room track drops are ignored. Because FP2 radar and cloud pushes lag by ~0.5–1.0s (about 1–2 blocks at walking speed), LumiCore projects your walking velocity vector forward on exit (`+0.6s`) and backward on entry (`-0.5s`), stopping at Aqara **Edge/Wall** blocks (`regionType: 3`), so hits land on the actual doorway threshold.
+- **Occupancy-Warmup Guard:** Because occupancy-gated streaming takes ~2–4s to open when you enter an empty room, tracks born during the first 4 seconds of a new stream are excluded from entry scoring so mid-room late captures never register as doors.
+- **Active Sitting-Dwell Decay (Never Decays from Inactivity):** LumiCore persists a compact sparse grid (`1..320` cells in `/data/lumicore/doors.json`) with per-cell saturation caps so it never grows unbounded and never forgets your doors while you're away. Instead, sitting or standing still in a cell actively erodes any accidental door hits on that cell (every 5s of stationary dwell decays hits, and ≥ 25s rejects the cell as a seating/living area).
+- **Perimeter Boost & Cross-Room Portals:** Cells on the outer edge of visited space (or bordering Aqara Edge zones) receive a doorway boost. When a walking track vanishes in one FP2 and a new track appears in another room's FP2 within ±10s, LumiCore boosts both cells and labels the connected room (`↔ Kitchen`, etc.).
+- **Auto or Manual Door Placement:** You can either let it learn over a day or two (~8+ walks) and click **Apply**, or click **`+ Draw Door`** in LumiCore Studio anytime to paint your doorway directly on the 16×20 map and save it as an Aqara **Entrance/Exit** zone (`regionType: 2`, with an automatic backup first). Confirmed doorways also speed up room-clear dwell when someone walks out through them.
+
+### 5. Automatic Furniture & Room Layout Detection
+Using the same bounded 16×20 occupancy matrix (`DwellSeconds` + `VisitedBlocks` in `/data/lumicore/doors.json`, with zero extra API calls), LumiCore passively maps your room's furniture:
+- **Seating & Rest Spots (Chairs, Desks, Couches, Beds):** Cells where someone dwells stationary for ≥ 25 seconds are clustered by footprint and dwell time into seating/rest spots. Click **`+ Zone`** on any detected spot in LumiCore Studio to pre-fill those exact cells in the Zone Editor.
+- **Solid Obstacles (Tables, Islands, Dressers):** Once ≥ 18 walkable floor cells are mapped, LumiCore runs a border flood-fill to separate empty space outside your walls from enclosed unvisited interior voids — highlighting tables, islands, and large furniture with a hatched overlay when you toggle **Furniture** in Studio.
 
 ---
 

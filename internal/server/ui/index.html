@@ -270,6 +270,15 @@
     outline: 2px solid var(--cell-edit-outline);
     outline-offset: -2px;
   }
+  .cell.obstacle-hatch {
+    background-image: repeating-linear-gradient(
+      -45deg,
+      rgba(120, 144, 156, 0.35),
+      rgba(120, 144, 156, 0.35) 4px,
+      rgba(120, 144, 156, 0.10) 4px,
+      rgba(120, 144, 156, 0.10) 8px
+    );
+  }
   .overlay {
     position: absolute; inset: 0; pointer-events: none; z-index: 4;
   }
@@ -398,6 +407,7 @@
         <button id="tool-paint" class="active-tool">Paint</button>
         <button id="tool-erase">Erase</button>
         <button id="btn-door-heat">Doors</button>
+        <button id="btn-furn-heat">Furniture</button>
         <button id="btn-expand-grid" title="Toggle extra-large grid">Expand</button>
         <button id="btn-live-lease">Stream Live</button>
       </div>
@@ -473,13 +483,24 @@
 
     <div id="doors-panel" style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px;">
       <div class="toolbar" style="margin-bottom:6px;">
-        <h2 style="margin:0;">Auto-Discovered Doors</h2>
-        <button id="btn-reset-doors" style="font-size:11px;padding:4px 8px;">Reset</button>
+        <h2 style="margin:0;">Doors &amp; Entrances</h2>
+        <div class="btn-group">
+          <button id="btn-draw-door" class="primary" style="font-size:11px;padding:4px 8px;">+ Draw Door</button>
+          <button id="btn-reset-doors" style="font-size:11px;padding:4px 8px;">Reset</button>
+        </div>
       </div>
       <div id="doors-summary" style="font-size:12px;color:var(--muted);margin-bottom:8px;">
         Observing room walks to detect doorways...
       </div>
       <div id="doors-list" class="zone-list" style="max-height:180px;"></div>
+    </div>
+
+    <div id="furniture-panel" style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px;">
+      <h2 style="margin:0 0 6px;">Detected Furniture</h2>
+      <div id="furniture-summary" style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+        Learning seating spots and solid obstacles...
+      </div>
+      <div id="furniture-list" class="zone-list" style="max-height:190px;"></div>
     </div>
   </section>
 </main>
@@ -579,6 +600,7 @@
   let toolMode = "paint"; // "paint" | "erase"
   let dragging = false;
   let showDoorHeatmap = false;
+  let showFurnitureOverlay = false;
   let leaseTimer = null;
   let streamingLeaseDid = null;
   const targetDotEls = new Map(); // stable key -> DOM element for smooth CSS gliding
@@ -766,7 +788,71 @@
 
     renderZones();
     renderDoors();
+    renderFurniture();
     renderGrid();
+  }
+
+  function renderFurniture() {
+    const dev = activeDevice();
+    const layout = (dev && dev.layout) || {};
+    const seating = layout.seating || [];
+    const obstacles = layout.obstacles || [];
+    const walked = layout.walkable_cells || 0;
+    $("furniture-summary").textContent = layout.ready
+      ? `${seating.length} seating/rest spot${seating.length === 1 ? "" : "s"} · ${obstacles.length} obstacle${obstacles.length === 1 ? "" : "s"} (${walked} walked cells)`
+      : `Mapping room floor (${walked}/18 walked cells) · ${seating.length} seating spot${seating.length === 1 ? "" : "s"} found`;
+
+    const list = $("furniture-list");
+    if (!seating.length && !obstacles.length) {
+      list.innerHTML = '<div class="empty" style="padding:10px 4px;">Sit normally and walk around the room — chairs, beds, and tables appear automatically.</div>';
+      return;
+    }
+    list.innerHTML = "";
+    for (const s of seating) {
+      const row = document.createElement("div");
+      row.className = "zone-row";
+      row.style.cursor = "default";
+      row.innerHTML = `
+        <span style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+          <i class="swatch" style="background:rgba(126,87,194,0.65)"></i>
+          <span style="display:flex;flex-direction:column;min-width:0;">
+            <span style="font-weight:500;font-size:13px;">${esc(s.label)}</span>
+            <span style="font-size:11px;color:var(--muted);">Dwell: ${s.dwell_sec}s · ${s.blocks.length} cells (${Math.round((s.confidence || 0) * 100)}%)</span>
+          </span>
+        </span>
+        <button style="font-size:11px;padding:4px 8px;flex-shrink:0;">+ Zone</button>`;
+      row.querySelector("button").onclick = () => {
+        if (!dev) return;
+        editingZone = {
+          deviceId: dev.meta.did,
+          name: s.label,
+          regionType: 0,
+          colorId: Math.floor(Math.random() * 8) + 1,
+          sensitivity: 2,
+          rangeId: 0,
+          isNew: true,
+          blocks: new Set(s.blocks || []),
+        };
+        renderZones();
+        renderGrid();
+        toast(`Pre-filled ${s.blocks.length} cells from "${s.label}" — rename & save to FP2`);
+      };
+      list.appendChild(row);
+    }
+    for (const o of obstacles) {
+      const row = document.createElement("div");
+      row.className = "zone-row";
+      row.style.cursor = "default";
+      row.innerHTML = `
+        <span style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+          <i class="swatch" style="background:rgba(120,144,156,0.55)"></i>
+          <span style="display:flex;flex-direction:column;min-width:0;">
+            <span style="font-weight:500;font-size:13px;">${esc(o.label)}</span>
+            <span style="font-size:11px;color:var(--muted);">Enclosed unvisited space (${Math.round((o.confidence || 0) * 100)}%)</span>
+          </span>
+        </span>`;
+      list.appendChild(row);
+    }
   }
 
   function renderDoors() {
@@ -903,6 +989,30 @@
     renderGrid();
   }
 
+  function startDrawDoor() {
+    const dev = activeDevice();
+    if (!dev) return;
+    const existing = (dev.zones || []).find((z) => z.regionType === 2);
+    if (existing) {
+      startEditZone(existing);
+      toast("Paint or erase your door cells on the grid, then click Save Zone to FP2");
+      return;
+    }
+    editingZone = {
+      deviceId: dev.meta.did,
+      name: "Entrance / Exit",
+      regionType: 2,
+      colorId: 4,
+      sensitivity: 2,
+      rangeId: 0,
+      isNew: true,
+      blocks: new Set(),
+    };
+    renderZones();
+    renderGrid();
+    toast("Paint where your doorway is on the grid, then click Save Zone to FP2");
+  }
+
   function renderGrid() {
     const dev = activeDevice();
     const cells = $("grid").children;
@@ -910,7 +1020,7 @@
     overlay.innerHTML = "";
     for (let i = 0; i < cells.length; i++) {
       cells[i].style.background = "";
-      cells[i].classList.remove("selected-edit");
+      cells[i].classList.remove("selected-edit", "obstacle-hatch");
     }
     if (!dev) return;
 
@@ -968,6 +1078,41 @@
         lbl.textContent = `Door #${idx + 1}`;
         lbl.style.left = `${(sd.center_col / 16) * 100}%`;
         lbl.style.top = `${(sd.center_row / 20) * 100}%`;
+        overlay.appendChild(lbl);
+      }
+    }
+
+    // Optional Automatic Furniture & Obstacle Overlay
+    if (showFurnitureOverlay && dev.layout) {
+      const dm = dev.layout.dwell_heatmap || {};
+      const vals = Object.values(dm);
+      const maxD = vals.length ? Math.max(...vals) : 1;
+      for (const [bStr, sec] of Object.entries(dm)) {
+        const b = Number(bStr);
+        if (b >= 1 && b <= 320 && sec > 0) {
+          const alpha = (0.18 + 0.58 * (sec / maxD)).toFixed(2);
+          cells[b - 1].style.background = `rgba(126, 87, 194, ${alpha})`;
+        }
+      }
+      for (const s of dev.layout.seating || []) {
+        const lbl = document.createElement("div");
+        lbl.className = "zone-label";
+        lbl.style.background = "rgba(94, 53, 177, 0.88)";
+        lbl.textContent = s.label;
+        lbl.style.left = `${(s.center_col / 16) * 100}%`;
+        lbl.style.top = `${(s.center_row / 20) * 100}%`;
+        overlay.appendChild(lbl);
+      }
+      for (const o of dev.layout.obstacles || []) {
+        for (const b of o.blocks || []) {
+          if (b >= 1 && b <= 320) cells[b - 1].classList.add("obstacle-hatch");
+        }
+        const lbl = document.createElement("div");
+        lbl.className = "zone-label";
+        lbl.style.background = "rgba(69, 90, 100, 0.88)";
+        lbl.textContent = o.label;
+        lbl.style.left = `${(o.center_col / 16) * 100}%`;
+        lbl.style.top = `${(o.center_row / 20) * 100}%`;
         overlay.appendChild(lbl);
       }
     }
@@ -1047,6 +1192,11 @@
     $("btn-door-heat").className = showDoorHeatmap ? "active-tool" : "";
     renderGrid();
   };
+  $("btn-furn-heat").onclick = () => {
+    showFurnitureOverlay = !showFurnitureOverlay;
+    $("btn-furn-heat").className = showFurnitureOverlay ? "active-tool" : "";
+    renderGrid();
+  };
   $("btn-expand-grid").onclick = () => {
     const expanded = $("main-layout").classList.toggle("grid-expanded");
     $("btn-expand-grid").className = expanded ? "active-tool" : "";
@@ -1066,6 +1216,7 @@
     else startViewerLease(activeDid);
   };
   $("btn-new-zone").onclick = startNewZone;
+  $("btn-draw-door").onclick = startDrawDoor;
   $("btn-cancel-zone").onclick = () => { editingZone = null; renderZones(); renderGrid(); };
 
   $("btn-save-zone").onclick = async () => {

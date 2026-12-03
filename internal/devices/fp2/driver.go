@@ -247,14 +247,15 @@ func (d *Driver) Observe(did string, now time.Time, event any) (any, bool) {
 	return exitedAtDoor, true
 }
 
-// Report returns the generic devices.LearningReport backed by the FP2 doorway heatmap.
+// Report returns the generic devices.LearningReport backed by the FP2 doorway and room-layout learner.
 func (d *Driver) Report(did string) devices.LearningReport {
 	dl := d.doorLearner()
 	if dl == nil {
-		return devices.LearningReport{Kind: d.LearningKind(), DisplayName: "Doorway Discovery"}
+		return devices.LearningReport{Kind: d.LearningKind(), DisplayName: "Doorway & Furniture Discovery"}
 	}
 	rep := dl.Snapshot(did)
-	suggestions := make([]devices.LearningSuggestion, 0, len(rep.SuggestedDoors))
+	layout := dl.LayoutSnapshot(did)
+	suggestions := make([]devices.LearningSuggestion, 0, len(rep.SuggestedDoors)+len(layout.Seating)+len(layout.Obstacles))
 	for i, sd := range rep.SuggestedDoors {
 		suggestions = append(suggestions, devices.LearningSuggestion{
 			ID:             fmt.Sprintf("doorway_%d", i+1),
@@ -263,18 +264,50 @@ func (d *Driver) Report(did string) devices.LearningReport {
 			Summary:        fmt.Sprintf("In: %d, Out: %d, Handoffs: %d (%d cells)", sd.EntryHits, sd.ExitHits, sd.HandoffHits, len(sd.Blocks)),
 			ConnectedRooms: sd.ConnectedRooms,
 			Data: map[string]any{
+				"kind":       "doorway",
 				"blocks":     sd.Blocks,
 				"center_col": sd.CenterCol,
 				"center_row": sd.CenterRow,
 			},
 		})
 	}
+	for i, s := range layout.Seating {
+		suggestions = append(suggestions, devices.LearningSuggestion{
+			ID:         fmt.Sprintf("seating_%d", i+1),
+			Label:      s.Label,
+			Confidence: s.Confidence,
+			Summary:    fmt.Sprintf("Stationary dwell: %ds (%d cells)", s.DwellSec, len(s.Blocks)),
+			Data: map[string]any{
+				"kind":       "seating",
+				"blocks":     s.Blocks,
+				"center_col": s.CenterCol,
+				"center_row": s.CenterRow,
+			},
+		})
+	}
+	for i, o := range layout.Obstacles {
+		suggestions = append(suggestions, devices.LearningSuggestion{
+			ID:         fmt.Sprintf("obstacle_%d", i+1),
+			Label:      o.Label,
+			Confidence: o.Confidence,
+			Summary:    fmt.Sprintf("Enclosed unvisited area (%d cells)", len(o.Blocks)),
+			Data: map[string]any{
+				"kind":       "obstacle",
+				"blocks":     o.Blocks,
+				"center_col": o.CenterCol,
+				"center_row": o.CenterRow,
+			},
+		})
+	}
 	return devices.LearningReport{
 		Kind:        d.LearningKind(),
-		DisplayName: "Doorway Discovery",
+		DisplayName: "Doorway & Furniture Discovery",
 		TotalEvents: rep.TotalEvents,
 		Suggestions: suggestions,
-		Details:     rep,
+		Details: map[string]any{
+			"doors":  rep,
+			"layout": layout,
+		},
 	}
 }
 

@@ -48,6 +48,7 @@ type DeviceState struct {
 	ZoneLinks     []tracker.ZoneLink        `json:"zone_links,omitempty"`
 	IgnoredZones  []string                  `json:"ignored_zones,omitempty"`
 	Doors         tracker.DoorReport        `json:"doors,omitempty"`
+	Layout        tracker.LayoutReport      `json:"layout,omitempty"`
 	Learning      *devices.LearningReport   `json:"learning,omitempty"`
 	Backups       []string                  `json:"backups,omitempty"`
 }
@@ -417,6 +418,7 @@ func (s *Server) deviceState(did string) DeviceState {
 		ZoneLinks:     zoneLinks,
 		IgnoredZones:  ignored,
 		Doors:         s.doors.Snapshot(did),
+		Layout:        s.doors.LayoutSnapshot(did),
 		Learning:      learning,
 		Backups:       backups,
 	}

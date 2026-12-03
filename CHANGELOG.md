@@ -3,6 +3,23 @@
 All notable changes to **LumiCore** are documented in this file.
 *(The Home Assistant App changelog is also mirrored in [`lumicore/CHANGELOG.md`](lumicore/CHANGELOG.md) so Home Assistant Supervisor displays release notes directly in the Apps UI.)*
 
+## [0.5.0] - 2026-12-03
+
+### Added
+- **Automatic Furniture & Room Layout Detection:** Infers seating/rest spots (`Chair / Desk Seat`, `Couch / Seating Area`, `Bed / Large Lounge`) from stationary dwell and large solid obstacles (`Table / Cabinet`, `Large Furniture / Table`) via enclosed-void border flood-fill over walked floor and Edge zones — reusing the bounded 16×20 matrix with zero extra Aqara API calls.
+- **Furniture Overlay & 1-Click `+ Zone` in LumiCore Studio:** Toggle **Furniture** on the 16×20 grid to see dwell heatmaps and hatched obstacles, and convert any discovered seating spot into a new FP2 zone with one click.
+
+## [0.4.4] - 2026-12-03
+
+### Added
+- **`+ Draw Door` in LumiCore Studio:** Manually paint or edit Entrance/Exit (`regionType: 2`) doorways directly on the 16×20 grid and save them straight to your FP2 with automatic pre-save backups.
+- **Active Sitting-Dwell Heatmap Decay:** Stationary dwell actively erodes stray door heatmap hits on cells where you sit too long (every 5s), with per-cell saturation caps (`100` hits / `300s` dwell) and zero decay from inactivity.
+
+## [0.4.3] - 2026-12-03
+
+### Fixed
+- **Auto-Door Discovery accuracy overhaul:** Added stationary dwell rejection (excludes desks, beds, and couches), stream-warmup guard (stops occupancy-gated late-join mid-room captures from logging as entries), velocity gating + 0.6s trajectory projection to compensate for FP2 radar lag near doorways, perimeter/edge-zone boosting, and exact vanish-timestamp (`tr.lastAt`) cross-room handoff matching.
+
 ## [0.4.2] - 2026-12-03
 
 ### Changed

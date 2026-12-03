@@ -1,3 +1,24 @@
+## 0.5.0
+
+### Automatic Furniture & Room Layout Detection
+- **Seating & Rest Detection:** Clusters high stationary-dwell cells (`≥ 25s`) into inferred furniture footprints (`Chair / Desk Seat`, `Couch / Seating Area`, `Bed / Large Lounge`) with a 1-click **`+ Zone`** button in LumiCore Studio to pre-fill the Zone Editor.
+- **Solid Obstacle / Large Furniture Detection:** Uses a 16×20 border flood-fill over walked floor and Edge walls to distinguish enclosed unvisited interior voids (tables, kitchen islands, dressers) from empty space outside the room.
+- **Furniture Overlay in Studio:** Added a **Furniture** toggle in LumiCore Studio displaying purple dwell heatmaps for seating/rest spots and cross-hatched overlays for detected solid obstacles, plus exposed layout insights through the pluggable `devices.Learner` API.
+
+## 0.4.4
+
+### Door Studio & Dwell Decay
+- **Manual Door Drawing (`+ Draw Door`):** Added a `+ Draw Door` button in LumiCore Studio so you can paint or edit your Entrance/Exit doorway (`regionType: 2`) directly on the 16×20 grid anytime and save it straight to your FP2 (with automatic pre-save backup).
+- **Active Sitting-Dwell Heatmap Decay:** Sitting/lingering in a cell actively erodes any stray door heatmap hits there (every 5s of stationary dwell decays hits on that cell), while per-cell saturation caps keep `doors.json` bounded without ever decaying real doorways during absence/vacations.
+
+## 0.4.3
+
+### Auto-Door Discovery Overhaul
+- **Stationary Dwell Rejection:** Tracks stationary dwell time per grid cell so desks, beds, couches, and standing spots (≥ 25s stationary dwell) are rejected instead of being misclassified as doorways.
+- **Velocity-Gated Entries & Exits + Trajectory Projection:** Compensates for 0.5–1.0s FP2 radar/cloud frame lag by projecting walking exit/entry trajectories ~0.5–0.6s toward the doorway threshold (stopping at Aqara Edge/Wall blocks). Only counts entries when the stream was already live for ≥ 4s and the person walks away immediately, and only counts exits when actively walking during the final 5s.
+- **Perimeter & Edge-Zone Boost:** Boosts cells on the boundary of visited space or adjacent to Aqara Edge/Wall zones (`regionType: 3`).
+- **Accurate Cross-Room Handoffs:** Uses the exact timestamp the radar dot vanished (`tr.lastAt`) instead of HomeKit's delayed clear timestamp, so Bedroom ↔ Living Room ↔ Kitchen portals match reliably.
+
 ## 0.4.2
 
 ### Mobile & Grid Improvements

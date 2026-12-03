@@ -378,7 +378,49 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 		t.Fatalf("expected persisted doors after reload, got %+v", rep2)
 	}
 
-	// 4. Door-aware fastExit drops count in DwellDecrease/4 (2s instead of 8s)
+	// 4. Sitting at a desk (6,6) for 30s then walking to door (1,2) rejects the desk and keeps only the door
+	deskBlock := aqara.BlockID(6, 6)
+	dlDesk := tracker.NewDoorLearner("")
+	dlDesk.MarkStreamStarted(bedDID, t0) // track born at t0+1s is within 4s warmup!
+	for sec := 1; sec <= 30; sec++ {
+		dlDesk.ObserveFrame(bedDID, t0.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{{ID: 5, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
+	}
+	// Stand up at t0+31s and walk to door (1.5, 2.5) by t0+34s, then vanish
+	dlDesk.ObserveFrame(bedDID, t0.Add(32*time.Second), []aqara.RawTarget{{ID: 5, TargetType: 0, Col: 4.0, Row: 4.5}}, nil)
+	dlDesk.ObserveFrame(bedDID, t0.Add(34*time.Second), []aqara.RawTarget{{ID: 5, TargetType: 0, Col: 1.5, Row: 2.5}}, nil)
+	dlDesk.ObserveFrame(bedDID, t0.Add(37*time.Second), nil, nil)
+	deskRep := dlDesk.Snapshot(bedDID)
+	if deskRep.Heatmap[deskBlock] != 0 {
+		t.Fatalf("desk block %d should have 0 door score due to warmup+dwell rejection, got %d", deskBlock, deskRep.Heatmap[deskBlock])
+	}
+	if deskRep.Heatmap[doorBlock] == 0 {
+		t.Fatalf("expected door block %d to receive exit score, got heatmap=%v", doorBlock, deskRep.Heatmap)
+	}
+
+	// 4b. Sitting in a cell that previously picked up door hits actively decays those hits to 0,
+	// while absence of data does NOT decay a real doorway.
+	dlDecay := tracker.NewDoorLearner("")
+	dlDecay.ObserveFrame(bedDID, t0, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
+	dlDecay.ObserveFrame(bedDID, t0.Add(2*time.Second), []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 3.5, Row: 3.5}}, nil)
+	dlDecay.ObserveFrame(bedDID, t0.Add(5*time.Second), nil, nil)
+	beforeDecay := dlDecay.Snapshot(bedDID)
+	if len(beforeDecay.Heatmap) == 0 {
+		t.Fatalf("expected initial door heatmap hits before sitting")
+	}
+	// Sit on every heated cell for 30s -> active dwell erodes hits down to 0
+	for b := range beforeDecay.Heatmap {
+		c := float64((b-1)%aqara.GridColumns) + 0.5
+		r := float64((b-1)/aqara.GridColumns) + 0.5
+		baseSit := t0.Add(10 * time.Second)
+		for sec := 0; sec <= 30; sec++ {
+			dlDecay.ObserveFrame(bedDID, baseSit.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{{ID: 99, TargetType: 0, Col: c, Row: r}}, nil)
+		}
+	}
+	if afterDecay := dlDecay.Snapshot(bedDID); len(afterDecay.Heatmap) != 0 {
+		t.Fatalf("expected active sitting dwell to erode heatmap hits to empty, got %v", afterDecay.Heatmap)
+	}
+
+	// 5. Door-aware fastExit drops count in DwellDecrease/4 (2s instead of 8s)
 	f := tracker.NewPersonFilter(tracker.FilterConfig{
 		MinSeparationBlocks: 2.0,
 		DwellIncrease:       3 * time.Second,
@@ -391,5 +433,56 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 	f.IngestWithDoor(t0.Add(5*time.Second), nil, true) // 2s elapsed == DwellDecrease/4
 	if snap := f.Snapshot(bedDID, tracker.StatusLive, true, true); snap.PeopleCount != 0 {
 		t.Fatalf("expected fastExit to clear PeopleCount in 2s, got %d", snap.PeopleCount)
+	}
+}
+
+func TestAutomaticFurnitureAndObstacleDetection(t *testing.T) {
+	did := "lumi1.cccccccccccc"
+	dl := tracker.NewDoorLearner("")
+	t0 := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+
+	// Walk a 6x6 perimeter ring (rows 4..9, cols 4..9) around an unvisited 2x2 table (rows 6..7, cols 6..7)
+	// plus fill inner ring rows 5..8, cols 5..8 EXCEPT (6,6),(6,7),(7,6),(7,7)
+	sec := 0
+	for r := 4; r <= 9; r++ {
+		for c := 4; c <= 9; c++ {
+			if (r == 6 || r == 7) && (c == 6 || c == 7) {
+				continue // solid coffee table — never walked through!
+			}
+			dl.ObserveFrame(did, t0.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{
+				{ID: 1, TargetType: 0, Col: float64(c) + 0.5, Row: float64(r) + 0.5},
+			}, nil)
+			sec++
+		}
+	}
+
+	// Sit stationary at a desk/chair cell (row 4, col 4) for 40 seconds
+	sitBase := t0.Add(time.Duration(sec+5) * time.Second)
+	for i := 0; i <= 40; i++ {
+		dl.ObserveFrame(did, sitBase.Add(time.Duration(i)*time.Second), []aqara.RawTarget{
+			{ID: 2, TargetType: 0, Col: 4.5, Row: 4.5},
+		}, nil)
+	}
+
+	layout := dl.LayoutSnapshot(did)
+	if !layout.Ready {
+		t.Fatalf("expected layout.Ready=true with %d walked cells", layout.WalkableCells)
+	}
+	if len(layout.Seating) != 1 || layout.Seating[0].Kind != "seating" || layout.Seating[0].Blocks[0] != aqara.BlockID(4, 4) {
+		t.Fatalf("expected 1 seating cluster at (4,4), got %+v", layout.Seating)
+	}
+	if len(layout.Obstacles) != 1 || len(layout.Obstacles[0].Blocks) != 4 {
+		t.Fatalf("expected exactly 1 enclosed 4-cell table obstacle (ignoring outside room), got %+v", layout.Obstacles)
+	}
+	wantTable := map[int]bool{
+		aqara.BlockID(6, 6): true,
+		aqara.BlockID(6, 7): true,
+		aqara.BlockID(7, 6): true,
+		aqara.BlockID(7, 7): true,
+	}
+	for _, b := range layout.Obstacles[0].Blocks {
+		if !wantTable[b] {
+			t.Fatalf("unexpected obstacle block %d; got %v", b, layout.Obstacles[0].Blocks)
+		}
 	}
 }

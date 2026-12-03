@@ -13,14 +13,23 @@ import (
 )
 
 const (
-	doorMinLifetime     = 2 * time.Second
-	doorMinTravelBlocks = 1.8
-	doorTrackTimeout    = 2500 * time.Millisecond
-	doorHandoffWindow   = 8 * time.Second
-	doorSaveInterval    = 15 * time.Second
+	doorMinLifetime       = 1500 * time.Millisecond
+	doorMinTravelBlocks   = 1.8
+	doorTrackTimeout      = 2500 * time.Millisecond
+	doorHandoffWindow     = 10 * time.Second
+	doorSaveInterval      = 15 * time.Second
+	doorStreamWarmup      = 4 * time.Second // Ignore firstBlock births right after occupancy-gated stream opens
+	doorMotionWindow      = 5 * time.Second // Must be actively moving within 5s of birth/death
+	doorMinEndpointTravel = 1.4             // Minimum blocks walked near entry or exit to distinguish walking from sitting
+	doorStationaryRadius  = 0.9  // Stay within 0.9 blocks to count as stationary dwell
+	doorMaxDwellSec       = 25.0 // Blocks with >= 25s stationary dwell are desks/beds/couches, not doors
+	doorDwellCapSec       = 300.0
+	doorHitCap            = 100
+	doorVisitedCap        = 1000
+	doorDwellDecayStepSec = 5.0 // Every 5s of sitting in a cell actively erodes false door hits there
 )
 
-// SuggestedDoor is a clustered doorway patch learned from track births, deaths, and cross-room handoffs.
+// SuggestedDoor is a clustered doorway patch learned from verified walking entries, exits, and cross-room handoffs.
 type SuggestedDoor struct {
 	Blocks         []int    `json:"blocks"`
 	CenterCol      float64  `json:"center_col"`
@@ -39,16 +48,28 @@ type DoorReport struct {
 	SuggestedDoors []SuggestedDoor `json:"suggested_doors,omitempty"`
 }
 
+type trackSample struct {
+	col float64
+	row float64
+	at  time.Time
+}
+
 type activeTrack struct {
-	firstCol   float64
-	firstRow   float64
-	firstBlock int
-	firstAt    time.Time
-	lastCol    float64
-	lastRow    float64
-	lastBlock  int
-	lastAt     time.Time
-	maxTravel  float64
+	firstCol       float64
+	firstRow       float64
+	firstBlock     int
+	firstAt        time.Time
+	bornAfterWarm  bool // true if cloud stream was already live >= doorStreamWarmup when born
+	lastCol        float64
+	lastRow        float64
+	lastBlock      int
+	lastAt         time.Time
+	maxTravel      float64
+	earlyTravel    float64 // max distance moved from first pos within doorMotionWindow of birth
+	anchorCol      float64
+	anchorRow      float64
+	anchorAt       time.Time
+	trail          []trackSample
 }
 
 type recentExit struct {
@@ -62,30 +83,36 @@ type persistedDeviceDoors struct {
 	EntryHits      map[int]int            `json:"entry_hits,omitempty"`
 	ExitHits       map[int]int            `json:"exit_hits,omitempty"`
 	HandoffHits    map[int]int            `json:"handoff_hits,omitempty"`
-	ConnectedRooms map[int]map[string]int `json:"connected_rooms,omitempty"` // block -> other room name -> count
+	DwellSeconds   map[int]float64        `json:"dwell_seconds,omitempty"`
+	VisitedBlocks  map[int]int            `json:"visited_blocks,omitempty"`
+	ConnectedRooms map[int]map[string]int `json:"connected_rooms,omitempty"`
 	TotalEvents    int                    `json:"total_events"`
 }
 
-// DoorLearner observes FP2 radar track births, deaths, and cross-room handoffs over time
-// to automatically discover doorway locations on the 16x20 grid.
+// DoorLearner observes FP2 radar tracks to discover real doorways while rejecting desks, beds,
+// couches, stationary reflections, and late-join occupancy-gated mid-room spawns.
 type DoorLearner struct {
-	mu          sync.RWMutex
-	filePath    string
-	roomNames   map[string]string                // did -> display name
-	tracks      map[string]map[int]*activeTrack  // did -> targetID -> track
-	recentExits []recentExit
-	data        map[string]*persistedDeviceDoors // did -> persisted stats
-	dirty       bool
-	lastSaveAt  time.Time
+	mu            sync.RWMutex
+	filePath      string
+	roomNames     map[string]string                // did -> display name
+	streamStartAt map[string]time.Time             // did -> when live stream became active
+	edgeBlocks    map[string]map[int]struct{}      // did -> Aqara Edge/Wall blocks
+	tracks        map[string]map[int]*activeTrack  // did -> targetID -> track
+	recentExits   []recentExit
+	data          map[string]*persistedDeviceDoors // did -> persisted stats
+	dirty         bool
+	lastSaveAt    time.Time
 }
 
 // NewDoorLearner creates a DoorLearner backed by filePath (empty disables disk persistence).
 func NewDoorLearner(filePath string) *DoorLearner {
 	dl := &DoorLearner{
-		filePath:  filePath,
-		roomNames: make(map[string]string),
-		tracks:    make(map[string]map[int]*activeTrack),
-		data:      make(map[string]*persistedDeviceDoors),
+		filePath:      filePath,
+		roomNames:     make(map[string]string),
+		streamStartAt: make(map[string]time.Time),
+		edgeBlocks:    make(map[string]map[int]struct{}),
+		tracks:        make(map[string]map[int]*activeTrack),
+		data:          make(map[string]*persistedDeviceDoors),
 	}
 	dl.load()
 	return dl
@@ -101,15 +128,29 @@ func (dl *DoorLearner) SetRoomName(did, name string) {
 	dl.mu.Unlock()
 }
 
+// MarkStreamStarted records when a room's live radar stream opened so late-join captures
+// (when occupancy gating took 2-4s to subscribe) aren't mistakenly credited as doorway entries.
+func (dl *DoorLearner) MarkStreamStarted(did string, at time.Time) {
+	dl.mu.Lock()
+	dl.streamStartAt[did] = at
+	dl.mu.Unlock()
+}
+
+// SetEdgeBlocks stores the room's Aqara Edge/Wall blocks (regionType == 3) to boost perimeter doorways.
+func (dl *DoorLearner) SetEdgeBlocks(did string, blocks map[int]struct{}) {
+	dl.mu.Lock()
+	cp := make(map[int]struct{}, len(blocks))
+	for b := range blocks {
+		cp[b] = struct{}{}
+	}
+	dl.edgeBlocks[did] = cp
+	dl.mu.Unlock()
+}
+
 func (dl *DoorLearner) ensureLocked(did string) *persistedDeviceDoors {
 	d, ok := dl.data[did]
 	if !ok {
-		d = &persistedDeviceDoors{
-			EntryHits:      make(map[int]int),
-			ExitHits:       make(map[int]int),
-			HandoffHits:    make(map[int]int),
-			ConnectedRooms: make(map[int]map[string]int),
-		}
+		d = &persistedDeviceDoors{}
 		dl.data[did] = d
 	}
 	if d.EntryHits == nil {
@@ -120,6 +161,12 @@ func (dl *DoorLearner) ensureLocked(did string) *persistedDeviceDoors {
 	}
 	if d.HandoffHits == nil {
 		d.HandoffHits = make(map[int]int)
+	}
+	if d.DwellSeconds == nil {
+		d.DwellSeconds = make(map[int]float64)
+	}
+	if d.VisitedBlocks == nil {
+		d.VisitedBlocks = make(map[int]int)
 	}
 	if d.ConnectedRooms == nil {
 		d.ConnectedRooms = make(map[int]map[string]int)
@@ -138,6 +185,10 @@ func (dl *DoorLearner) ObserveFrame(did string, now time.Time, targets []aqara.R
 		tmap = make(map[int]*activeTrack)
 		dl.tracks[did] = tmap
 	}
+	d := dl.ensureLocked(did)
+
+	streamStart := dl.streamStartAt[did]
+	streamWarmed := streamStart.IsZero() || now.Sub(streamStart) >= doorStreamWarmup
 
 	seen := make(map[int]bool, len(targets))
 	for _, tgt := range targets {
@@ -146,26 +197,73 @@ func (dl *DoorLearner) ObserveFrame(did string, now time.Time, targets []aqara.R
 			continue
 		}
 		seen[tgt.ID] = true
+		if d.VisitedBlocks[b] < doorVisitedCap {
+			d.VisitedBlocks[b]++
+		}
+
 		if tr, exists := tmap[tgt.ID]; exists {
+			dt := now.Sub(tr.lastAt).Seconds()
+			if dt > 0 && dt < 5.0 {
+				if math.Hypot(tgt.Col-tr.anchorCol, tgt.Row-tr.anchorRow) <= doorStationaryRadius {
+					if now.Sub(tr.anchorAt) >= 3*time.Second {
+						prevBucket := int(d.DwellSeconds[b] / doorDwellDecayStepSec)
+						d.DwellSeconds[b] = math.Min(doorDwellCapSec, d.DwellSeconds[b]+dt)
+						newBucket := int(d.DwellSeconds[b] / doorDwellDecayStepSec)
+						// Actively erode any door heatmap hits on this cell whenever you sit here too long
+						if newBucket > prevBucket {
+							steps := newBucket - prevBucket
+							decayHitMap(d.EntryHits, b, steps)
+							decayHitMap(d.ExitHits, b, steps)
+							decayHitMap(d.HandoffHits, b, steps)
+						}
+						dl.dirty = true
+					}
+				} else {
+					tr.anchorCol = tgt.Col
+					tr.anchorRow = tgt.Row
+					tr.anchorAt = now
+				}
+			}
+
 			tr.lastCol = tgt.Col
 			tr.lastRow = tgt.Row
 			tr.lastBlock = b
 			tr.lastAt = now
-			dist := math.Hypot(tgt.Col-tr.firstCol, tgt.Row-tr.firstRow)
-			if dist > tr.maxTravel {
-				tr.maxTravel = dist
+
+			distFromStart := math.Hypot(tgt.Col-tr.firstCol, tgt.Row-tr.firstRow)
+			if distFromStart > tr.maxTravel {
+				tr.maxTravel = distFromStart
+			}
+			if now.Sub(tr.firstAt) <= doorMotionWindow && distFromStart > tr.earlyTravel {
+				tr.earlyTravel = distFromStart
+			}
+
+			tr.trail = append(tr.trail, trackSample{col: tgt.Col, row: tgt.Row, at: now})
+			// Prune trail older than doorMotionWindow + 2s
+			cut := 0
+			for cut < len(tr.trail)-1 && now.Sub(tr.trail[cut].at) > doorMotionWindow+2*time.Second {
+				cut++
+			}
+			if cut > 0 {
+				tr.trail = append([]trackSample(nil), tr.trail[cut:]...)
 			}
 		} else {
-			tmap[tgt.ID] = &activeTrack{
-				firstCol:   tgt.Col,
-				firstRow:   tgt.Row,
-				firstBlock: b,
-				firstAt:    now,
-				lastCol:    tgt.Col,
-				lastRow:    tgt.Row,
-				lastBlock:  b,
-				lastAt:     now,
+			tr := &activeTrack{
+				firstCol:      tgt.Col,
+				firstRow:      tgt.Row,
+				firstBlock:    b,
+				firstAt:       now,
+				bornAfterWarm: streamWarmed,
+				lastCol:       tgt.Col,
+				lastRow:       tgt.Row,
+				lastBlock:     b,
+				lastAt:        now,
+				anchorCol:     tgt.Col,
+				anchorRow:     tgt.Row,
+				anchorAt:      now,
+				trail:         []trackSample{{col: tgt.Col, row: tgt.Row, at: now}},
 			}
+			tmap[tgt.ID] = tr
 			dl.matchCrossRoomEntryLocked(did, b, now)
 		}
 	}
@@ -176,7 +274,7 @@ func (dl *DoorLearner) ObserveFrame(did string, now time.Time, targets []aqara.R
 			continue
 		}
 		if now.Sub(tr.lastAt) >= doorTrackTimeout {
-			if dl.finalizeTrackLocked(did, tr, now, entranceBlocks) {
+			if dl.finalizeTrackLocked(did, tr, entranceBlocks) {
 				exitedAtDoor = true
 			}
 			delete(tmap, id)
@@ -194,40 +292,175 @@ func (dl *DoorLearner) FlushDevice(did string, now time.Time, entranceBlocks map
 	defer dl.mu.Unlock()
 	tmap := dl.tracks[did]
 	for id, tr := range tmap {
-		dl.finalizeTrackLocked(did, tr, now, entranceBlocks)
+		dl.finalizeTrackLocked(did, tr, entranceBlocks)
 		delete(tmap, id)
 	}
+	delete(dl.streamStartAt, did)
 	dl.pruneRecentExitsLocked(now)
 	dl.maybeSaveLocked(now, true)
 }
 
-func (dl *DoorLearner) finalizeTrackLocked(did string, tr *activeTrack, now time.Time, entranceBlocks map[int]struct{}) bool {
+func (tr *activeTrack) recentExitTravel() float64 {
+	var best float64
+	for _, s := range tr.trail {
+		if tr.lastAt.Sub(s.at) <= doorMotionWindow {
+			dist := math.Hypot(tr.lastCol-s.col, tr.lastRow-s.row)
+			if dist > best {
+				best = dist
+			}
+		}
+	}
+	return best
+}
+
+func (dl *DoorLearner) finalizeTrackLocked(did string, tr *activeTrack, entranceBlocks map[int]struct{}) bool {
 	lifetime := tr.lastAt.Sub(tr.firstAt)
 	if lifetime < doorMinLifetime || tr.maxTravel < doorMinTravelBlocks {
 		return false
 	}
 	d := dl.ensureLocked(did)
-	d.EntryHits[tr.firstBlock]++
-	d.ExitHits[tr.lastBlock]++
-	d.TotalEvents++
-	dl.dirty = true
+	recorded := false
 
-	name := dl.roomNames[did]
-	if name == "" {
-		name = did
+	// 1. Entry credit ONLY if stream was already warmed up AND person walked away quickly
+	if tr.bornAfterWarm && tr.earlyTravel >= doorMinEndpointTravel {
+		entryBlock := dl.projectEntryBlockLocked(did, tr)
+		addHitCapped(d.EntryHits, entryBlock, 1)
+		if entryBlock != tr.firstBlock {
+			addHitCapped(d.EntryHits, tr.firstBlock, 1)
+		}
+		recorded = true
 	}
-	dl.recentExits = append(dl.recentExits, recentExit{
-		did:   did,
-		name:  name,
-		block: tr.lastBlock,
-		at:    now,
-	})
 
-	return dl.isDoorBlockLocked(did, tr.lastBlock, entranceBlocks)
+	// 2. Exit credit ONLY if person was actively walking toward lastBlock in the final 5s.
+	// Project forward ~0.6s along exit velocity to compensate for 0.5-1.0s FP2 radar/cloud lag.
+	exitTravel := tr.recentExitTravel()
+	validExit := exitTravel >= doorMinEndpointTravel
+	if validExit {
+		exitBlock := dl.projectExitBlockLocked(did, tr)
+		addHitCapped(d.ExitHits, exitBlock, 2)
+		if exitBlock != tr.lastBlock {
+			addHitCapped(d.ExitHits, tr.lastBlock, 1)
+		}
+		recorded = true
+
+		name := dl.roomNames[did]
+		if name == "" {
+			name = did
+		}
+		// Use tr.lastAt (exact moment radar dot vanished), NOT FlushDevice's delayed timestamp!
+		dl.recentExits = append(dl.recentExits, recentExit{
+			did:   did,
+			name:  name,
+			block: exitBlock,
+			at:    tr.lastAt,
+		})
+		if recorded {
+			d.TotalEvents++
+			dl.dirty = true
+		}
+		return dl.isDoorBlockLocked(did, exitBlock, entranceBlocks) || dl.isDoorBlockLocked(did, tr.lastBlock, entranceBlocks)
+	}
+
+	if recorded {
+		d.TotalEvents++
+		dl.dirty = true
+	}
+	return false
 }
 
-func (dl *DoorLearner) matchCrossRoomEntryLocked(entryDID string, entryBlock int, now time.Time) {
-	dl.pruneRecentExitsLocked(now)
+// projectExitBlockLocked extrapolates the final walking velocity vector forward by ~0.6s
+// (clamped to 1.6 blocks, stopping before Aqara Edge/Wall blocks) to land on the actual doorway
+// threshold even when FP2 frame lag drops the dot 1-2 blocks before the wall.
+func (dl *DoorLearner) projectExitBlockLocked(did string, tr *activeTrack) int {
+	if len(tr.trail) < 2 {
+		return tr.lastBlock
+	}
+	// Pick a trail sample ~0.8-2.5s before tr.lastAt for a clean velocity estimate
+	ref := tr.trail[0]
+	for i := len(tr.trail) - 2; i >= 0; i-- {
+		dt := tr.lastAt.Sub(tr.trail[i].at)
+		if dt >= 700*time.Millisecond && dt <= 3*time.Second {
+			ref = tr.trail[i]
+			break
+		}
+	}
+	dtSec := tr.lastAt.Sub(ref.at).Seconds()
+	if dtSec <= 0.2 {
+		return tr.lastBlock
+	}
+	dx := tr.lastCol - ref.col
+	dy := tr.lastRow - ref.row
+	dist := math.Hypot(dx, dy)
+	if dist < 0.8 {
+		return tr.lastBlock
+	}
+	// Extrapolate 0.6s forward along unit direction, clamped to [0.5, 1.6] blocks
+	step := (dist / dtSec) * 0.6
+	if step < 0.5 {
+		step = 0.5
+	}
+	if step > 1.6 {
+		step = 1.6
+	}
+	ux, uy := dx/dist, dy/dist
+	return dl.stepTowardBoundaryLocked(did, tr.lastCol, tr.lastRow, ux, uy, step)
+}
+
+// projectEntryBlockLocked projects backward ~0.5s along the initial walking vector to compensate
+// for first-detection lag when stepping through a doorway.
+func (dl *DoorLearner) projectEntryBlockLocked(did string, tr *activeTrack) int {
+	if len(tr.trail) < 2 {
+		return tr.firstBlock
+	}
+	ref := tr.trail[len(tr.trail)-1]
+	for i := 1; i < len(tr.trail); i++ {
+		dt := tr.trail[i].at.Sub(tr.firstAt)
+		if dt >= 700*time.Millisecond && dt <= 3*time.Second {
+			ref = tr.trail[i]
+			break
+		}
+	}
+	dtSec := ref.at.Sub(tr.firstAt).Seconds()
+	if dtSec <= 0.2 {
+		return tr.firstBlock
+	}
+	dx := ref.col - tr.firstCol
+	dy := ref.row - tr.firstRow
+	dist := math.Hypot(dx, dy)
+	if dist < 0.8 {
+		return tr.firstBlock
+	}
+	step := (dist / dtSec) * 0.5
+	if step < 0.5 {
+		step = 0.5
+	}
+	if step > 1.4 {
+		step = 1.4
+	}
+	// Step backward opposite initial movement direction
+	ux, uy := -dx/dist, -dy/dist
+	return dl.stepTowardBoundaryLocked(did, tr.firstCol, tr.firstRow, ux, uy, step)
+}
+
+func (dl *DoorLearner) stepTowardBoundaryLocked(did string, startCol, startRow, ux, uy, maxStep float64) int {
+	edges := dl.edgeBlocks[did]
+	best := aqara.BlockAt(startCol, startRow)
+	for s := 0.4; s <= maxStep+0.01; s += 0.4 {
+		c := startCol + ux*s
+		r := startRow + uy*s
+		b := aqara.BlockAt(c, r)
+		if b == 0 {
+			break
+		}
+		if _, isEdge := edges[b]; isEdge {
+			break
+		}
+		best = b
+	}
+	return best
+}
+
+func (dl *DoorLearner) matchCrossRoomEntryLocked(entryDID string, entryBlock int, entryAt time.Time) {
 	entryName := dl.roomNames[entryDID]
 	if entryName == "" {
 		entryName = entryDID
@@ -237,23 +470,25 @@ func (dl *DoorLearner) matchCrossRoomEntryLocked(entryDID string, entryBlock int
 		if ex.did == entryDID {
 			continue
 		}
-		// Cross-room handoff: track exited room ex.did and entered room entryDID within doorHandoffWindow!
+		delta := entryAt.Sub(ex.at)
+		if delta < -2*time.Second || delta > doorHandoffWindow {
+			continue
+		}
 		dIn := dl.ensureLocked(entryDID)
-		dIn.HandoffHits[entryBlock] += 2
+		addHitCapped(dIn.HandoffHits, entryBlock, 2)
 		if dIn.ConnectedRooms[entryBlock] == nil {
 			dIn.ConnectedRooms[entryBlock] = make(map[string]int)
 		}
 		dIn.ConnectedRooms[entryBlock][ex.name]++
 
 		dOut := dl.ensureLocked(ex.did)
-		dOut.HandoffHits[ex.block] += 2
+		addHitCapped(dOut.HandoffHits, ex.block, 2)
 		if dOut.ConnectedRooms[ex.block] == nil {
 			dOut.ConnectedRooms[ex.block] = make(map[string]int)
 		}
 		dOut.ConnectedRooms[ex.block][entryName]++
 
 		dl.dirty = true
-		// Consume matched exit so it doesn't double-match
 		dl.recentExits = append(dl.recentExits[:i], dl.recentExits[i+1:]...)
 		return
 	}
@@ -262,11 +497,54 @@ func (dl *DoorLearner) matchCrossRoomEntryLocked(entryDID string, entryBlock int
 func (dl *DoorLearner) pruneRecentExitsLocked(now time.Time) {
 	kept := dl.recentExits[:0]
 	for _, ex := range dl.recentExits {
-		if now.Sub(ex.at) <= doorHandoffWindow {
+		if now.Sub(ex.at) <= 2*time.Minute {
 			kept = append(kept, ex)
 		}
 	}
 	dl.recentExits = kept
+}
+
+func (dl *DoorLearner) blockScoreLocked(did string, d *persistedDeviceDoors, b int) int {
+	raw := float64(d.EntryHits[b] + d.ExitHits[b]*2 + d.HandoffHits[b]*3)
+	if raw <= 0 {
+		return 0
+	}
+	// Reject living/seating spots (desks, beds, couches) where people spend >= 25s stationary
+	dwell := d.DwellSeconds[b]
+	if dwell >= doorMaxDwellSec && d.HandoffHits[b] == 0 {
+		return 0
+	}
+	if dwell > 5.0 {
+		raw *= math.Max(0.15, 1.0-(dwell/doorMaxDwellSec)*0.85)
+	}
+	// Boost cells sitting on the perimeter of visited space or adjacent to Aqara Edge/Wall blocks
+	if dl.isPerimeterBlockLocked(did, d, b) {
+		raw *= 1.4
+	}
+	return int(math.Round(raw))
+}
+
+func (dl *DoorLearner) isPerimeterBlockLocked(did string, d *persistedDeviceDoors, b int) bool {
+	row := (b - 1) / aqara.GridColumns
+	col := (b - 1) % aqara.GridColumns
+	if row == 0 || row == aqara.GridRows-1 || col == 0 || col == aqara.GridColumns-1 {
+		return true
+	}
+	edges := dl.edgeBlocks[did]
+	unvisitedNeighbors := 0
+	for _, off := range [][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
+		nb := aqara.BlockID(row+off[0], col+off[1])
+		if nb == 0 {
+			return true
+		}
+		if _, isEdge := edges[nb]; isEdge {
+			return true
+		}
+		if d.VisitedBlocks[nb] == 0 {
+			unvisitedNeighbors++
+		}
+	}
+	return unvisitedNeighbors >= 1
 }
 
 func (dl *DoorLearner) isDoorBlockLocked(did string, block int, entranceBlocks map[int]struct{}) bool {
@@ -285,8 +563,7 @@ func (dl *DoorLearner) isDoorBlockLocked(did string, block int, entranceBlocks m
 			if nb == 0 {
 				continue
 			}
-			score := d.EntryHits[nb] + d.ExitHits[nb] + d.HandoffHits[nb]*2
-			if score >= 4 {
+			if dl.blockScoreLocked(did, d, nb) >= 5 {
 				return true
 			}
 		}
@@ -327,7 +604,7 @@ func (dl *DoorLearner) Snapshot(did string) DoorReport {
 		allBlocks[b] = struct{}{}
 	}
 	for b := range allBlocks {
-		score := d.EntryHits[b] + d.ExitHits[b] + d.HandoffHits[b]*2
+		score := dl.blockScoreLocked(did, d, b)
 		if score > 0 {
 			heatmap[b] = score
 			if score > maxScore {
@@ -336,14 +613,13 @@ func (dl *DoorLearner) Snapshot(did string) DoorReport {
 		}
 	}
 
-	if maxScore < 2 {
+	if maxScore < 3 {
 		return DoorReport{TotalEvents: d.TotalEvents, Heatmap: heatmap}
 	}
 
-	// Select hotspot blocks (>= 2 hits and >= 35% of maxScore) and cluster 8-connected neighbors
-	thresh := int(math.Ceil(float64(maxScore) * 0.35))
-	if thresh < 2 {
-		thresh = 2
+	thresh := int(math.Ceil(float64(maxScore) * 0.40))
+	if thresh < 3 {
+		thresh = 3
 	}
 	hot := make(map[int]bool)
 	for b, s := range heatmap {
@@ -380,15 +656,14 @@ func (dl *DoorLearner) Snapshot(did string) DoorReport {
 				}
 			}
 		}
-		// Keep top 9 highest-scoring blocks if a cluster grows wide
 		sort.Slice(comp, func(i, j int) bool {
 			if heatmap[comp[i]] != heatmap[comp[j]] {
 				return heatmap[comp[i]] > heatmap[comp[j]]
 			}
 			return comp[i] < comp[j]
 		})
-		if len(comp) > 9 {
-			comp = comp[:9]
+		if len(comp) > 6 {
+			comp = comp[:6]
 		}
 		sort.Ints(comp)
 
@@ -412,7 +687,8 @@ func (dl *DoorLearner) Snapshot(did string) DoorReport {
 		}
 		sort.Strings(connRooms)
 
-		conf := math.Min(0.99, float64(totalScore)/12.0)
+		// Require ~8+ real walks for high confidence so 1-2 walks don't look overly certain
+		conf := math.Min(0.99, float64(totalScore)/32.0)
 		doors = append(doors, SuggestedDoor{
 			Blocks:         comp,
 			CenterCol:      round2(sumC / float64(len(comp))),
@@ -426,8 +702,8 @@ func (dl *DoorLearner) Snapshot(did string) DoorReport {
 	}
 
 	sort.Slice(doors, func(i, j int) bool {
-		si := doors[i].EntryHits + doors[i].ExitHits + doors[i].HandoffHits*2
-		sj := doors[j].EntryHits + doors[j].ExitHits + doors[j].HandoffHits*2
+		si := doors[i].EntryHits + doors[i].ExitHits*2 + doors[i].HandoffHits*3
+		sj := doors[j].EntryHits + doors[j].ExitHits*2 + doors[j].HandoffHits*3
 		if si != sj {
 			return si > sj
 		}
@@ -438,6 +714,27 @@ func (dl *DoorLearner) Snapshot(did string) DoorReport {
 		TotalEvents:    d.TotalEvents,
 		Heatmap:        heatmap,
 		SuggestedDoors: doors,
+	}
+}
+
+func addHitCapped(m map[int]int, block, delta int) {
+	v := m[block] + delta
+	if v > doorHitCap {
+		v = doorHitCap
+	}
+	m[block] = v
+}
+
+func decayHitMap(m map[int]int, block, steps int) {
+	cur, ok := m[block]
+	if !ok || cur <= 0 {
+		return
+	}
+	cur -= steps
+	if cur <= 0 {
+		delete(m, block)
+	} else {
+		m[block] = cur
 	}
 }
 

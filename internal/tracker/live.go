@@ -130,6 +130,10 @@ func (t *LiveTracker) SetZones(did string, zones []aqara.Zone) {
 	f := t.filters[did]
 	t.mu.Unlock()
 	f.SetZones(zones)
+	if t.doors != nil {
+		zm := aqara.BuildZoneMap(zones)
+		t.doors.SetEdgeBlocks(did, zm.EdgeBlocks)
+	}
 }
 
 func (t *LiveTracker) SetIgnoredZones(did string, names []string) {
@@ -427,6 +431,9 @@ func (t *LiveTracker) syncSubscriptions(ctx context.Context, clientID string, su
 		}
 		subscribed[did] = now
 		if !exists {
+			if t.doors != nil {
+				t.doors.MarkStreamStarted(did, now)
+			}
 			t.setDeviceState(did, StatusWatching, true, true)
 		}
 	}
