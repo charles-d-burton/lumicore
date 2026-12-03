@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -113,10 +114,69 @@ func New(
 }
 
 func (s *Server) Start(ctx context.Context) {
+	s.loadPersistedDevices()
 	if s.mqttClient != nil {
 		s.mqttClient.Start(ctx)
 	}
 	s.live.Start(ctx)
+	if s.cloud.Status().SignedIn {
+		go s.refreshAllDevices()
+	}
+}
+
+func (s *Server) devicesFilePath() string {
+	if s.stateDir == "" {
+		return ""
+	}
+	return filepath.Join(s.stateDir, "devices.json")
+}
+
+func (s *Server) savePersistedDevices() {
+	path := s.devicesFilePath()
+	if path == "" {
+		return
+	}
+	s.mu.RLock()
+	list := make([]DeviceMeta, 0, len(s.devices))
+	for _, m := range s.devices {
+		cp := *m
+		cp.Occupied = false // always start unoccupied until HA sends live occupancy
+		list = append(list, cp)
+	}
+	s.mu.RUnlock()
+	sort.Slice(list, func(i, j int) bool { return list[i].DID < list[j].DID })
+	raw, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+func (s *Server) loadPersistedDevices() {
+	path := s.devicesFilePath()
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var list []DeviceMeta
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return
+	}
+	for _, m := range list {
+		if _, err := s.registerDeviceInternal(m.Serial, m.Model, m.Driver, m.Name, m.Area, false); err != nil {
+			s.log.Warn("ignoring persisted device", "serial", m.Serial, "err", err)
+		}
+	}
 }
 
 func (s *Server) Stop() {
@@ -132,8 +192,17 @@ func (s *Server) Stop() {
 	}
 }
 
-// RegisterDevice binds a discovered Aqara device to its matching Driver from the Registry.
+// RegisterDevice binds a discovered Aqara device to its matching Driver from the Registry and persists it.
 func (s *Server) RegisterDevice(serial, model, driverName, name, area string, occupied bool) (DeviceMeta, error) {
+	meta, err := s.registerDeviceInternal(serial, model, driverName, name, area, occupied)
+	if err != nil {
+		return DeviceMeta{}, err
+	}
+	s.savePersistedDevices()
+	return meta, nil
+}
+
+func (s *Server) registerDeviceInternal(serial, model, driverName, name, area string, occupied bool) (DeviceMeta, error) {
 	did, err := aqara.DIDFromSerial(serial)
 	if err != nil {
 		return DeviceMeta{}, err

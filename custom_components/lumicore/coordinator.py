@@ -65,6 +65,7 @@ class LumiCoreCoordinator:
         self._unsubs: list[CALLBACK_TYPE] = []
         self._did_to_local_entities: dict[str, list[str]] = {}
         self._reauth_triggered = False
+        self._has_connected_once = False
 
     def _headers(self) -> dict[str, str]:
         if self.api_token:
@@ -266,6 +267,9 @@ class LumiCoreCoordinator:
                     self._ws = ws
                     self.connected = True
                     backoff = 2
+                    if self._has_connected_once:
+                        self.hass.async_create_task(self._async_resync_after_reconnect())
+                    self._has_connected_once = True
                     async_dispatcher_send(self.hass, signal_updated(self.entry.entry_id))
 
                     async for msg in ws:
@@ -285,6 +289,11 @@ class LumiCoreCoordinator:
 
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 30)
+
+    async def _async_resync_after_reconnect(self) -> None:
+        """Re-push options, devices, and current local occupancy when the LumiCore container restarts."""
+        await self.async_sync_options()
+        await self.async_discover_and_register_devices()
 
     @callback
     def _handle_ws_message(self, raw: str) -> None:
