@@ -2,15 +2,38 @@
 
 from __future__ import annotations
 
+import logging
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 
-from .const import DOMAIN, PLATFORMS
+from .const import CONF_ADDON_SLUG, CONF_DAEMON_URL, CONF_USE_ADDON, DOMAIN, PLATFORMS
 from .coordinator import LumiCoreCoordinator
+from .supervisor import LumiCoreSupervisorError, async_ensure_addon_running
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up LumiCore from a config entry."""
+    """Set up LumiCore from a config entry, auto-starting the Supervisor App if managed."""
+    if entry.data.get(CONF_USE_ADDON):
+        try:
+            status = await async_ensure_addon_running(
+                hass, entry.data.get(CONF_ADDON_SLUG)
+            )
+            if status.url != entry.data.get(CONF_DAEMON_URL):
+                hass.config_entries.async_update_entry(
+                    entry,
+                    data={
+                        **entry.data,
+                        CONF_ADDON_SLUG: status.slug,
+                        CONF_DAEMON_URL: status.url,
+                    },
+                )
+        except LumiCoreSupervisorError as err:
+            raise ConfigEntryNotReady(str(err)) from err
+
     coordinator = LumiCoreCoordinator(hass, entry)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 

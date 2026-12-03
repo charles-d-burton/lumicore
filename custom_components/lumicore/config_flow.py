@@ -1,7 +1,8 @@
-"""Config, Reauth, and Options flow for LumiCore."""
+"""Config, Supervisor App auto-install, Reauth, and Options flow for LumiCore."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -27,10 +28,12 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     CONF_ACCOUNT,
+    CONF_ADDON_SLUG,
     CONF_API_TOKEN,
     CONF_COUNTRY,
     CONF_DAEMON_URL,
     CONF_PASSWORD,
+    CONF_USE_ADDON,
     DEFAULT_COUNTRY,
     DEFAULT_DAEMON_URL,
     DOMAIN,
@@ -39,6 +42,11 @@ from .const import (
     OPT_MIN_SEPARATION,
     OPT_OCCUPANCY_GATED,
     OPT_STALE_TIMEOUT,
+)
+from .supervisor import (
+    LumiCoreSupervisorError,
+    async_install_and_start_addon,
+    is_supervisor_available,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -85,20 +93,105 @@ async def _daemon_request(
 
 
 class LumiCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for LumiCore."""
+    """Handle a config flow for LumiCore (with Supervisor App auto-install on HAOS)."""
 
     VERSION = 1
 
     def __init__(self) -> None:
+        self._use_addon: bool = False
+        self._addon_slug: str = ""
         self._daemon_url: str = DEFAULT_DAEMON_URL
         self._api_token: str = ""
         self._reauth_entry: config_entries.ConfigEntry | None = None
+        self._install_task: asyncio.Task[None] | None = None
+        self._install_error: str | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
+        """Choose automatic Supervisor App container management on HAOS, or external daemon URL."""
+        if not is_supervisor_available(self.hass):
+            return await self.async_step_manual()
+
+        if user_input is not None:
+            self._use_addon = bool(user_input.get(CONF_USE_ADDON, True))
+            if self._use_addon:
+                return await self.async_step_install_addon()
+            return await self.async_step_manual()
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_USE_ADDON, default=True): BooleanSelector(),
+            }
+        )
+        return self.async_show_form(step_id="user", data_schema=schema)
+
+    async def async_step_install_addon(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Install and start the LumiCore App container via Home Assistant Supervisor."""
+        if self._install_task is None:
+            self._install_error = None
+            self._install_task = self.hass.async_create_task(self._async_run_install())
+
+        if not self._install_task.done():
+            return self.async_show_progress(
+                step_id="install_addon",
+                progress_action="install_addon",
+                progress_task=self._install_task,
+            )
+
+        self._install_task = None
+        if self._install_error:
+            return self.async_show_progress_done(next_step_id="install_failed")
+        return self.async_show_progress_done(next_step_id="post_install")
+
+    async def _async_run_install(self) -> None:
+        try:
+            status = await async_install_and_start_addon(self.hass)
+            self._addon_slug = status.slug
+            self._daemon_url = status.url
+            self._api_token = ""
+        except LumiCoreSupervisorError as err:
+            _LOGGER.error("LumiCore App install/start failed: %s", err)
+            self._install_error = "addon_install_failed"
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Unexpected error installing LumiCore App")
+            self._install_error = "addon_install_failed"
+
+    async def async_step_install_failed(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Abort cleanly if Supervisor could not install/start the LumiCore App."""
+        return self.async_abort(reason=self._install_error or "addon_install_failed")
+
+    async def async_step_post_install(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Verify health/auth status on the newly started Supervisor App and proceed to Aqara login."""
+        await self.async_set_unique_id(self._addon_slug or self._daemon_url)
+        self._abort_if_unique_id_configured()
+
+        session = async_get_clientsession(self.hass)
+        try:
+            auth_status, auth_data = await _daemon_request(
+                session, self._daemon_url, self._api_token, "GET", "/api/v1/auth/status"
+            )
+            if auth_status == 200 and auth_data.get("signed_in"):
+                return self._create_entry()
+        except (aiohttp.ClientError, TimeoutError):
+            return self.async_abort(reason="addon_start_failed")
+
+        return await self.async_step_aqara_login()
+
+    async def async_step_manual(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Connect to an externally hosted LumiCore Docker container or binary."""
         errors: dict[str, str] = {}
         if user_input is not None:
+            self._use_addon = False
+            self._addon_slug = ""
             self._daemon_url = str(user_input[CONF_DAEMON_URL]).strip().rstrip("/")
             self._api_token = str(user_input.get(CONF_API_TOKEN) or "").strip()
             session = async_get_clientsession(self.hass)
@@ -142,12 +235,14 @@ class LumiCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ),
             }
         )
-        return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
+        return self.async_show_form(
+            step_id="manual", data_schema=schema, errors=errors
+        )
 
     async def async_step_aqara_login(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Sign into Aqara Cloud via the LumiCore daemon (credentials are NOT stored in HA)."""
+        """Sign into Aqara Cloud via LumiCore (credentials are NOT stored in Home Assistant)."""
         errors: dict[str, str] = {}
         if user_input is not None:
             account = str(user_input.get(CONF_ACCOUNT) or "").strip()
@@ -206,14 +301,19 @@ class LumiCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._reauth_entry = self.hass.config_entries.async_get_entry(
             self.context["entry_id"]
         )
+        self._use_addon = bool(entry_data.get(CONF_USE_ADDON, False))
+        self._addon_slug = str(entry_data.get(CONF_ADDON_SLUG) or "")
         self._daemon_url = str(entry_data.get(CONF_DAEMON_URL) or DEFAULT_DAEMON_URL)
         self._api_token = str(entry_data.get(CONF_API_TOKEN) or "")
         return await self.async_step_aqara_login()
 
     def _create_entry(self) -> FlowResult:
+        title = "LumiCore" if self._use_addon else f"LumiCore ({self._daemon_url})"
         return self.async_create_entry(
-            title=f"LumiCore ({self._daemon_url})",
+            title=title,
             data={
+                CONF_USE_ADDON: self._use_addon,
+                CONF_ADDON_SLUG: self._addon_slug,
                 CONF_DAEMON_URL: self._daemon_url,
                 CONF_API_TOKEN: self._api_token,
             },

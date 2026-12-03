@@ -2,6 +2,7 @@
   "domain": "lumicore",
   "name": "LumiCore",
   "after_dependencies": [
+    "hassio",
     "homekit_controller",
     "matter",
     "zha"

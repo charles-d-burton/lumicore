@@ -1,0 +1,63 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up LumiCore",
+        "description": "LumiCore can automatically install and run its lightweight Go container via Home Assistant Supervisor (recommended), or connect to an existing external LumiCore instance.",
+        "data": {
+          "use_addon": "Use the official LumiCore App (auto-install and manage container)"
+        }
+      },
+      "install_addon": {
+        "title": "Installing LumiCore App"
+      },
+      "manual": {
+        "title": "Connect to External LumiCore",
+        "description": "Enter the URL of your LumiCore container or daemon.",
+        "data": {
+          "daemon_url": "LumiCore Daemon URL",
+          "api_token": "API Bearer Token (optional)"
+        }
+      },
+      "aqara_login": {
+        "title": "Sign in to Aqara Cloud",
+        "description": "Authenticate once with your Aqara account. Your password is sent directly to Aqara Cloud via LumiCore and is never saved in Home Assistant.",
+        "data": {
+          "account": "Aqara Email or Phone",
+          "password": "Password",
+          "country": "Region / Country Code"
+        }
+      }
+    },
+    "progress": {
+      "install_addon": "Installing and starting the LumiCore App container via Home Assistant Supervisor. This may take a minute..."
+    },
+    "error": {
+      "cannot_connect": "Unable to reach the LumiCore container.",
+      "invalid_token": "LumiCore rejected the API bearer token.",
+      "invalid_auth": "Aqara Cloud rejected the credentials or country code.",
+      "unknown": "Unexpected error communicating with LumiCore."
+    },
+    "abort": {
+      "already_configured": "LumiCore is already configured.",
+      "reauth_successful": "Aqara Cloud session restored successfully.",
+      "addon_install_failed": "Failed to install or start the LumiCore App via Supervisor. Check Supervisor logs and ensure the GHCR container image is public.",
+      "addon_start_failed": "The LumiCore App started but did not respond on port 8765."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "LumiCore Multi-Person & Cloud Tuning",
+        "description": "Tune occupancy-gated cloud streaming and spatial/temporal multi-person filtering.",
+        "data": {
+          "occupancy_gated": "Occupancy-gated cloud streaming (recommended)",
+          "min_separation_blocks": "Minimum person separation (FP2 grid blocks, 1 block = 0.5m)",
+          "dwell_increase_sec": "Dwell time before increasing people count (seconds)",
+          "dwell_decrease_sec": "Dwell time before decreasing people count (seconds)",
+          "stale_timeout_sec": "Drop stale radar targets after (seconds)"
+        }
+      }
+    }
+  }
+}

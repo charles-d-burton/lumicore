@@ -56,33 +56,36 @@ Want to add another Aqara product (FP1E, U200, G4, M3, etc.)? See [CONTRIBUTING.
 
 ## Installation
 
-### 1. Run the LumiCore Go Daemon
+### Home Assistant OS / Supervised (Recommended — Automatic Container Setup)
 
-#### Option A: Home Assistant App (formerly Add-on) — Recommended for HAOS
-1. In Home Assistant, go to **Settings → Apps → App Store → ⋮ → Repositories** and add this repository URL.
-2. Install **LumiCore** and start it. It listens at `http://local-lumicore:8765`.
+Just like Music Assistant or Matter Server, the LumiCore Marketplace integration automatically installs, configures (`Start on boot` + `Watchdog`), and starts the lightweight multi-arch Go container (`ghcr.io/charles-d-burton/lumicore`) via Home Assistant Supervisor — no manual daemon startup required.
 
-#### Option B: Standalone Cross-Platform Binary (Linux / macOS / Windows)
-Build locally or grab a release artifact:
+1. In Home Assistant, open **Settings → Marketplace** (or **HACS → Integrations**).
+2. Add `https://github.com/charles-d-burton/lumicore` as a custom repository (category: **Integration**) and install **LumiCore**.
+3. Restart Home Assistant.
+4. Go to **Settings → Devices & Services → Add Integration → LumiCore**:
+   - Leave **Use the official LumiCore App** checked and click **Submit** — Home Assistant Supervisor automatically pulls and starts the prebuilt LumiCore container.
+   - Sign into Aqara Cloud once (your password is sent directly to Aqara Cloud via LumiCore and never stored in Home Assistant).
+5. LumiCore automatically matches your existing HomeKit/Matter Aqara devices by serial number and model, streams local occupancy to gate cloud leases, and creates companion entities.
+
+### Docker / External Host (Optional)
+
+If you run Home Assistant Container/Core without Supervisor, run the prebuilt multi-arch container or native Go binary anywhere on your network and uncheck **Use the official LumiCore App** during setup:
+
+```bash
+docker run -d --name lumicore --restart unless-stopped \
+  -p 8765:8765 -v lumicore-data:/data \
+  ghcr.io/charles-d-burton/lumicore:latest
+```
+
+Or build a cross-platform binary directly (`linux/darwin/windows × amd64/arm64`):
 
 ```bash
 make build              # Native binary -> ./bin/lumicore
-make dist               # All 6 targets: linux/darwin/windows × amd64/arm64
-
+make dist               # All 6 targets
 ./bin/lumicore drivers  # List registered Aqara device drivers
-./bin/lumicore login    # Optional CLI sign-in (or sign in from HA UI)
 ./bin/lumicore serve --listen 0.0.0.0:8765 --state-dir ~/.lumicore
 ```
-
-### 2. Install the Home Assistant Marketplace Integration (HACS)
-
-1. In Home Assistant, open **Settings → Marketplace** (or **HACS → Integrations**).
-2. Add this repository as a custom repository (category: **Integration**) and install **LumiCore**.
-3. Restart Home Assistant.
-4. Go to **Settings → Devices & Services → Add Integration → LumiCore**:
-   - Enter your daemon URL (`http://local-lumicore:8765` for the HA App, or `http://<host>:8765`).
-   - Sign into Aqara Cloud once (your password is sent directly to Aqara Cloud via LumiCore and never stored in Home Assistant).
-5. LumiCore automatically matches your existing HomeKit/Matter Aqara devices by serial number and model, streams local occupancy to gate cloud leases, and creates companion entities.
 
 ---
 
