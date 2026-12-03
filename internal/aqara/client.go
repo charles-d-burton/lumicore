@@ -60,7 +60,7 @@ var StaticHeaders = map[string]string{
 	"Phone-Model": "Pixel 8##Mobile",
 	"Sys-Type":    "1",
 	"Sys-Version": "15",
-	"ClientId":    "",
+	"Clientid":    "",
 }
 
 const LoginPubKeyPEM = "-----BEGIN PUBLIC KEY-----\n" +
@@ -526,13 +526,12 @@ func (c *Client) PushSocketConfig() (wsURL string, headers http.Header, err erro
 			pair.AppID, hdrMap["Nonce"], hdrMap["Time"], sess.Token, pair.AppKey)))
 		hdrMap["Sign"] = hex.EncodeToString(sum[:])
 	}
-	delete(hdrMap, "UserId")
-	delete(hdrMap, "Content-Type")
-
 	h := make(http.Header, len(hdrMap))
 	for k, v := range hdrMap {
 		h.Set(k, v)
 	}
+	h.Del("UserId")
+	h.Del("Content-Type")
 	base := c.baseURLLocked(sess)
 	switch {
 	case strings.HasPrefix(base, "https://"):
@@ -661,22 +660,22 @@ func (c *Client) buildHeadersLocked(sess *Session, token *string, payload string
 	nowMS := strconv.FormatInt(c.clock().UnixMilli(), 10)
 	h := make(map[string]string, len(StaticHeaders)+10)
 	for k, v := range StaticHeaders {
-		h[k] = v
+		h[http.CanonicalHeaderKey(k)] = v
 	}
 	if sess != nil {
 		for k, v := range sess.Headers {
-			h[k] = v
+			h[http.CanonicalHeaderKey(k)] = v
 		}
-		h["PhoneId"] = sess.PhoneID
+		h[http.CanonicalHeaderKey("PhoneId")] = sess.PhoneID
 	}
-	h["Appid"] = pair.AppID
-	h["Nonce"] = nonce
-	h["Time"] = nowMS
-	h["Sign"] = Sign(pair.AppID, pair.AppKey, nonce, nowMS, token, payload)
-	h["Content-Type"] = "application/json; charset=utf-8"
+	h[http.CanonicalHeaderKey("Appid")] = pair.AppID
+	h[http.CanonicalHeaderKey("Nonce")] = nonce
+	h[http.CanonicalHeaderKey("Time")] = nowMS
+	h[http.CanonicalHeaderKey("Sign")] = Sign(pair.AppID, pair.AppKey, nonce, nowMS, token, payload)
+	h[http.CanonicalHeaderKey("Content-Type")] = "application/json; charset=utf-8"
 	if token != nil {
-		h["Token"] = *token
-		h["UserId"] = sess.UserID
+		h[http.CanonicalHeaderKey("Token")] = *token
+		h[http.CanonicalHeaderKey("UserId")] = sess.UserID
 	}
 	return h, nil
 }
@@ -685,9 +684,6 @@ func (c *Client) sendLocked(ctx context.Context, method, endpoint, payload strin
 	hdrs, err := c.buildHeadersLocked(sess, token, payload)
 	if err != nil {
 		return nil, err
-	}
-	for k, v := range extra {
-		hdrs[k] = v
 	}
 	reqURL := c.baseURLLocked(sess) + endpoint
 	var bodyReader io.Reader
@@ -703,6 +699,9 @@ func (c *Client) sendLocked(ctx context.Context, method, endpoint, payload strin
 		return nil, &APIError{Endpoint: endpoint, Message: err.Error()}
 	}
 	for k, v := range hdrs {
+		req.Header.Set(k, v)
+	}
+	for k, v := range extra {
 		req.Header.Set(k, v)
 	}
 	resp, err := c.httpClient.Do(req)

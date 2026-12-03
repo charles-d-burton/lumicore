@@ -7,6 +7,9 @@
     "matter",
     "zha"
   ],
+  "categories": [
+    "hubs_protocols.smart_home_hubs"
+  ],
   "codeowners": [
     "@charles-d-burton"
   ],
