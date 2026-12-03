@@ -1,0 +1,49 @@
+name: LumiCore
+slug: lumicore
+version: "0.1.0"
+description: Extensible cross-platform Go sidecar for Aqara devices — unlocks FP2 multi-person tracking, cloud settings, and zone backups alongside local HomeKit/Matter.
+url: https://github.com/charles-d-burton/lumicore
+arch:
+  - aarch64
+  - amd64
+  - armv7
+startup: services
+boot: auto
+init: false
+ports:
+  8765/tcp: 8765
+ports_description:
+  8765/tcp: HTTP/WebSocket API for the LumiCore Home Assistant Marketplace integration
+services:
+  - mqtt:want
+options:
+  log_level: info
+  occupancy_gated: true
+  occupancy_cooldown_sec: 45
+  min_separation_blocks: 2.5
+  dwell_increase_sec: 6
+  dwell_decrease_sec: 4
+  stale_timeout_sec: 10
+  api_token: ""
+  mqtt_host: ""
+  mqtt_port: 1883
+  mqtt_username: ""
+  mqtt_password: ""
+  mqtt_discovery_prefix: homeassistant
+  manual_serials: []
+schema:
+  log_level: list(debug|info|warn|error)
+  occupancy_gated: bool
+  occupancy_cooldown_sec: int(0,600)
+  min_separation_blocks: float(0.5,10.0)
+  dwell_increase_sec: int(0,60)
+  dwell_decrease_sec: int(0,60)
+  stale_timeout_sec: int(3,120)
+  api_token: password?
+  mqtt_host: str?
+  mqtt_port: port?
+  mqtt_username: str?
+  mqtt_password: password?
+  mqtt_discovery_prefix: str?
+  manual_serials:
+    - str

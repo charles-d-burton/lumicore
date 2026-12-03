@@ -1,0 +1,48 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to LumiCore",
+        "description": "Enter the URL of your LumiCore Go daemon (App default: http://local-lumicore:8765).",
+        "data": {
+          "daemon_url": "LumiCore Daemon URL",
+          "api_token": "API Bearer Token (optional)"
+        }
+      },
+      "aqara_login": {
+        "title": "Sign in to Aqara Cloud",
+        "description": "Authenticate once with your Aqara account. Your password is sent directly to Aqara Cloud via LumiCore and is never saved in Home Assistant.",
+        "data": {
+          "account": "Aqara Email or Phone",
+          "password": "Password",
+          "country": "Region / Country Code"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to reach the LumiCore daemon.",
+      "invalid_token": "LumiCore daemon rejected the API bearer token.",
+      "invalid_auth": "Aqara Cloud rejected the credentials or country code.",
+      "unknown": "Unexpected error communicating with LumiCore."
+    },
+    "abort": {
+      "already_configured": "This LumiCore daemon is already configured.",
+      "reauth_successful": "Aqara Cloud session restored successfully."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "LumiCore Multi-Person & Cloud Tuning",
+        "description": "Tune occupancy-gated cloud streaming and spatial/temporal multi-person filtering.",
+        "data": {
+          "occupancy_gated": "Occupancy-gated cloud streaming (recommended)",
+          "min_separation_blocks": "Minimum person separation (FP2 grid blocks, 1 block = 0.5m)",
+          "dwell_increase_sec": "Dwell time before increasing people count (seconds)",
+          "dwell_decrease_sec": "Dwell time before decreasing people count (seconds)",
+          "stale_timeout_sec": "Drop stale radar targets after (seconds)"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "domain": "lumicore",
+  "name": "LumiCore",
+  "after_dependencies": [
+    "homekit_controller",
+    "matter",
+    "zha"
+  ],
+  "codeowners": [
+    "@charles-d-burton"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/charles-d-burton/lumicore",
+  "integration_type": "hub",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/charles-d-burton/lumicore/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

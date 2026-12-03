@@ -1,0 +1,154 @@
+package devices_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/charles-d-burton/lumicore/internal/aqara"
+	"github.com/charles-d-burton/lumicore/internal/devices"
+	"github.com/charles-d-burton/lumicore/internal/devices/fp2"
+)
+
+type stubDriver struct {
+	info devices.DriverInfo
+}
+
+func (s *stubDriver) Info() devices.DriverInfo { return s.info }
+func (s *stubDriver) Refresh(context.Context, *aqara.Client, string) (devices.RefreshResult, error) {
+	return devices.RefreshResult{Values: map[string]any{"ok": true}}, nil
+}
+func (s *stubDriver) HandleCommand(context.Context, *aqara.Client, string, string, map[string]any) error {
+	return nil
+}
+
+func testJWT() string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`))
+	pay, _ := json.Marshal(map[string]any{"exp": time.Now().Add(24 * time.Hour).Unix()})
+	return hdr + "." + base64.RawURLEncoding.EncodeToString(pay) + ".sig"
+}
+
+func TestRegistryResolveAndMetadata(t *testing.T) {
+	reg, err := devices.NewDefaultRegistry(
+		fp2.New(),
+		&stubDriver{info: devices.DriverInfo{
+			Name:            "fp1e",
+			DisplayName:     "Aqara Presence Sensor FP1E",
+			SupportedModels: []string{"PS-S03D"},
+		}},
+	)
+	if err != nil {
+		t.Fatalf("NewDefaultRegistry failed: %v", err)
+	}
+
+	// Duplicate registration fails
+	if err := reg.Register(fp2.New()); err == nil {
+		t.Fatalf("expected duplicate driver registration error")
+	}
+
+	// Resolve by hardware model (case-insensitive)
+	drv, ok := reg.Resolve("ps-s02e", "", "")
+	if !ok || drv.Info().Name != "fp2" {
+		t.Fatalf("expected fp2 for ps-s02e, got %v ok=%v", drv, ok)
+	}
+	drv, ok = reg.Resolve("PS-S03D", "", "")
+	if !ok || drv.Info().Name != "fp1e" {
+		t.Fatalf("expected fp1e for PS-S03D, got %v ok=%v", drv, ok)
+	}
+
+	// Fallback to explicit driver name, then default
+	drv, ok = reg.Resolve("UNKNOWN-MODEL", "fp1e", "fp2")
+	if !ok || drv.Info().Name != "fp1e" {
+		t.Fatalf("expected explicit driver fallback fp1e")
+	}
+	drv, ok = reg.Resolve("", "", "fp2")
+	if !ok || drv.Info().Name != "fp2" {
+		t.Fatalf("expected default driver fallback fp2")
+	}
+
+	models := reg.AllSupportedModels()
+	if len(models) != 4 {
+		t.Fatalf("expected 4 sorted models, got %v", models)
+	}
+	infos := reg.AllInfo()
+	if len(infos) != 2 || infos[0].Name != "fp1e" || infos[1].Name != "fp2" {
+		t.Fatalf("expected sorted driver infos [fp1e fp2], got %+v", infos)
+	}
+}
+
+func TestFP2DriverRefreshAndCommands(t *testing.T) {
+	var writes []map[string]any
+	did := "lumi1.54ef44a1b2c3"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/res/query/by/resourceId":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"result": []map[string]any{
+					{"subjectId": did, "resourceId": aqara.RIDSensitivity, "value": "3"},
+					{"subjectId": did, "resourceId": aqara.RIDApproachDistance, "value": "0"},
+					{"subjectId": did, "resourceId": aqara.RIDAIMode, "value": "1"},
+				},
+			})
+		case "/devex/radar/range/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"result": []aqara.Zone{
+					{DeviceID: did, Name: "Desk", RegionType: aqara.RegionDetection, BlockList: []int{9, 10}, Sensitivity: 2},
+				},
+			})
+		case "/res/write":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			writes = append(writes, body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "result": map[string]any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := aqara.NewSessionStore(filepath.Join(t.TempDir(), "session.json"))
+	_ = store.Save(&aqara.Session{
+		UserID: "u1", Token: testJWT(), PhoneID: "P1", Area: "US", Country: "US", AppID: "a", AppKey: "k",
+	})
+	cloud := aqara.NewClient(store, aqara.WithBaseURL(srv.URL+"/"))
+	drv := fp2.New()
+
+	ctx := context.Background()
+	res, err := drv.Refresh(ctx, cloud, did)
+	if err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+	if res.Values["sensitivity"] != "High" || res.Values["approach_distance"] != "Far" || res.Values["ai_detection"] != true {
+		t.Fatalf("unexpected Refresh values: %+v", res.Values)
+	}
+	if len(res.Zones) != 1 || res.Zones[0].Name != "Desk" {
+		t.Fatalf("unexpected Refresh zones: %+v", res.Zones)
+	}
+
+	if err := drv.HandleCommand(ctx, cloud, did, "set_sensitivity", map[string]any{"option": "Low"}); err != nil {
+		t.Fatalf("set_sensitivity failed: %v", err)
+	}
+	if err := drv.HandleCommand(ctx, cloud, did, "set_approach_distance", map[string]any{"option": "Close"}); err != nil {
+		t.Fatalf("set_approach_distance failed: %v", err)
+	}
+	if err := drv.HandleCommand(ctx, cloud, did, "set_ai_detection", map[string]any{"value": false}); err != nil {
+		t.Fatalf("set_ai_detection failed: %v", err)
+	}
+	if err := drv.HandleCommand(ctx, cloud, did, "start_ai_learning", nil); err != nil {
+		t.Fatalf("start_ai_learning failed: %v", err)
+	}
+	if err := drv.HandleCommand(ctx, cloud, did, "set_sensitivity", map[string]any{"option": "Bogus"}); err == nil {
+		t.Fatalf("expected invalid sensitivity option to fail")
+	}
+	if len(writes) != 4 {
+		t.Fatalf("expected 4 Aqara res/write calls, got %d", len(writes))
+	}
+}

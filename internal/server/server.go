@@ -1,0 +1,718 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/charles-d-burton/lumicore/internal/aqara"
+	"github.com/charles-d-burton/lumicore/internal/devices"
+	"github.com/charles-d-burton/lumicore/internal/mqtt"
+	"github.com/charles-d-burton/lumicore/internal/tracker"
+	"github.com/charles-d-burton/lumicore/internal/ws"
+)
+
+// DeviceMeta describes one Aqara device discovered via HomeKit/Matter/Zigbee or manual config.
+type DeviceMeta struct {
+	Serial   string `json:"serial"`
+	DID      string `json:"did"`
+	Model    string `json:"model,omitempty"`
+	Driver   string `json:"driver"`
+	Name     string `json:"name"`
+	Area     string `json:"area,omitempty"`
+	Occupied bool   `json:"occupied"`
+}
+
+// DeviceState combines metadata, driver-reported entity values, live tracking, and zone backups.
+type DeviceState struct {
+	Meta       DeviceMeta                `json:"meta"`
+	Values     map[string]any            `json:"values"`
+	Attributes map[string]map[string]any `json:"attributes,omitempty"`
+	Tracking   tracker.RoomSnapshot      `json:"tracking"`
+	Zones      []aqara.Zone              `json:"zones,omitempty"`
+	Backups    []string                  `json:"backups,omitempty"`
+}
+
+// HubSnapshot is the complete state payload returned by GET /api/v1/devices and WS init.
+type HubSnapshot struct {
+	Session          aqara.SessionStatus    `json:"session"`
+	OccupancyGated   bool                   `json:"occupancy_gated"`
+	TotalPeopleCount int                    `json:"total_people_count"`
+	MultiplePeople   bool                   `json:"multiple_people"`
+	Drivers          []devices.DriverInfo   `json:"drivers"`
+	Devices          map[string]DeviceState `json:"devices"`
+}
+
+// Server exposes LumiCore's HTTP REST + WebSocket API for Home Assistant and optional MQTT Discovery.
+type Server struct {
+	cloud      *aqara.Client
+	registry   *devices.Registry
+	leases     *tracker.LeaseManager
+	live       *tracker.LiveTracker
+	mqttClient *mqtt.Client
+	stateDir   string
+	apiToken   string
+	log        *slog.Logger
+
+	mu      sync.RWMutex
+	devices map[string]*DeviceMeta
+	drivers map[string]devices.Driver
+	values  map[string]map[string]any
+	attrs   map[string]map[string]map[string]any
+	zones   map[string][]aqara.Zone
+
+	wsMu      sync.RWMutex
+	wsClients map[*ws.Conn]struct{}
+}
+
+// New constructs a LumiCore Server wired to the given device driver Registry.
+func New(
+	cloud *aqara.Client,
+	registry *devices.Registry,
+	leases *tracker.LeaseManager,
+	filterCfg tracker.FilterConfig,
+	mqttClient *mqtt.Client,
+	stateDir string,
+	apiToken string,
+	log *slog.Logger,
+	liveOpts ...tracker.LiveOption,
+) *Server {
+	if log == nil {
+		log = slog.Default()
+	}
+	s := &Server{
+		cloud:      cloud,
+		registry:   registry,
+		leases:     leases,
+		mqttClient: mqttClient,
+		stateDir:   stateDir,
+		apiToken:   apiToken,
+		log:        log,
+		devices:    make(map[string]*DeviceMeta),
+		drivers:    make(map[string]devices.Driver),
+		values:     make(map[string]map[string]any),
+		attrs:      make(map[string]map[string]map[string]any),
+		zones:      make(map[string][]aqara.Zone),
+		wsClients:  make(map[*ws.Conn]struct{}),
+	}
+	s.live = tracker.NewLiveTracker(cloud, leases, filterCfg, s.onTrackEvent, log, liveOpts...)
+	return s
+}
+
+func (s *Server) Start(ctx context.Context) {
+	if s.mqttClient != nil {
+		s.mqttClient.Start(ctx)
+	}
+	s.live.Start(ctx)
+}
+
+func (s *Server) Stop() {
+	s.live.Stop()
+	s.wsMu.Lock()
+	for c := range s.wsClients {
+		_ = c.Close()
+	}
+	clear(s.wsClients)
+	s.wsMu.Unlock()
+	if s.mqttClient != nil {
+		s.mqttClient.Stop()
+	}
+}
+
+// RegisterDevice binds a discovered Aqara device to its matching Driver from the Registry.
+func (s *Server) RegisterDevice(serial, model, driverName, name, area string, occupied bool) (DeviceMeta, error) {
+	did, err := aqara.DIDFromSerial(serial)
+	if err != nil {
+		return DeviceMeta{}, err
+	}
+	drv, ok := s.registry.Resolve(model, driverName, "fp2")
+	if !ok {
+		return DeviceMeta{}, fmt.Errorf("no LumiCore driver registered for model %q / driver %q", model, driverName)
+	}
+	drvInfo := drv.Info()
+	cleanSerial := strings.ToUpper(strings.TrimSpace(serial))
+	if name == "" {
+		name = drvInfo.DisplayName + " " + cleanSerial[len(cleanSerial)-4:]
+	}
+	meta := &DeviceMeta{
+		Serial:   cleanSerial,
+		DID:      did,
+		Model:    strings.ToUpper(strings.TrimSpace(model)),
+		Driver:   drvInfo.Name,
+		Name:     name,
+		Area:     area,
+		Occupied: occupied,
+	}
+
+	s.mu.Lock()
+	s.devices[did] = meta
+	s.drivers[did] = drv
+	if s.values[did] == nil {
+		s.values[did] = make(map[string]any)
+	}
+	s.mu.Unlock()
+
+	if drvInfo.SupportsLiveTrack {
+		s.live.EnsureDevice(did)
+		s.live.SetOccupied(did, occupied)
+	}
+	return *meta, nil
+}
+
+// RefreshDevice runs the device's registered Driver.Refresh against Aqara Cloud.
+func (s *Server) RefreshDevice(ctx context.Context, did string) (DeviceState, error) {
+	s.mu.RLock()
+	drv := s.drivers[did]
+	s.mu.RUnlock()
+	if drv == nil {
+		return DeviceState{}, fmt.Errorf("unknown device %q", did)
+	}
+	res, err := drv.Refresh(ctx, s.cloud, did)
+	if err != nil {
+		return DeviceState{}, err
+	}
+	s.mu.Lock()
+	if s.values[did] == nil {
+		s.values[did] = make(map[string]any)
+	}
+	for k, v := range res.Values {
+		s.values[did][k] = v
+	}
+	if res.Attributes != nil {
+		s.attrs[did] = res.Attributes
+	}
+	if res.Zones != nil {
+		s.zones[did] = res.Zones
+	}
+	s.mu.Unlock()
+
+	if drv.Info().SupportsLiveTrack && res.Zones != nil {
+		s.live.SetZones(did, res.Zones)
+	}
+	ds := s.deviceState(did)
+	s.broadcast(map[string]any{"type": "device_updated", "device": ds})
+	return ds, nil
+}
+
+func (s *Server) Snapshot() HubSnapshot {
+	s.mu.RLock()
+	dids := make([]string, 0, len(s.devices))
+	for d := range s.devices {
+		dids = append(dids, d)
+	}
+	s.mu.RUnlock()
+	sort.Strings(dids)
+
+	devs := make(map[string]DeviceState, len(dids))
+	total := 0
+	anyMulti := false
+	for _, did := range dids {
+		ds := s.deviceState(did)
+		devs[did] = ds
+		if ds.Tracking.Available {
+			total += ds.Tracking.PeopleCount
+			if ds.Tracking.MultiplePeople {
+				anyMulti = true
+			}
+		}
+	}
+	return HubSnapshot{
+		Session:          s.cloud.Status(),
+		OccupancyGated:   s.leases.IsOccupancyGated(),
+		TotalPeopleCount: total,
+		MultiplePeople:   anyMulti || total >= 2,
+		Drivers:          s.registry.AllInfo(),
+		Devices:          devs,
+	}
+}
+
+func (s *Server) deviceState(did string) DeviceState {
+	s.mu.RLock()
+	meta := s.devices[did]
+	drv := s.drivers[did]
+	vals := make(map[string]any, len(s.values[did])+4)
+	for k, v := range s.values[did] {
+		vals[k] = v
+	}
+	attrs := make(map[string]map[string]any, len(s.attrs[did])+2)
+	for k, v := range s.attrs[did] {
+		attrs[k] = v
+	}
+	zones := append([]aqara.Zone(nil), s.zones[did]...)
+	s.mu.RUnlock()
+
+	var m DeviceMeta
+	if meta != nil {
+		m = *meta
+	} else {
+		m = DeviceMeta{DID: did}
+	}
+
+	var snap tracker.RoomSnapshot
+	if drv != nil && drv.Info().SupportsLiveTrack {
+		snap = s.live.Snapshot(did)
+		vals["people_count"] = snap.PeopleCount
+		vals["raw_target_count"] = snap.RawTargetCount
+		vals["multiple_people"] = snap.MultiplePeople
+		vals["cloud_status"] = snap.CloudStatus
+		attrs["people_count"] = map[string]any{
+			"raw_target_count": snap.RawTargetCount,
+			"clustered_count":  snap.ClusteredCount,
+			"zone_counts":      snap.ZoneCounts,
+			"clusters":         snap.Clusters,
+			"streaming":        snap.Streaming,
+			"cloud_status":     snap.CloudStatus,
+		}
+		attrs["cloud_status"] = map[string]any{
+			"streaming":        snap.Streaming,
+			"homekit_occupied": m.Occupied,
+			"zone_count":       len(zones),
+		}
+	} else {
+		snap = tracker.RoomSnapshot{
+			DID:         did,
+			Available:   s.cloud.Status().SignedIn,
+			CloudStatus: tracker.StatusIdle,
+			ZoneCounts:  map[string]int{},
+		}
+		vals["cloud_status"] = snap.CloudStatus
+	}
+
+	backups, _ := aqara.ListBackups(filepath.Join(s.stateDir, "backups", strings.ToLower(m.Serial)), 20)
+	if cs, ok := attrs["cloud_status"]; ok {
+		cs["backups"] = backups
+	}
+	return DeviceState{
+		Meta:       m,
+		Values:     vals,
+		Attributes: attrs,
+		Tracking:   snap,
+		Zones:      zones,
+		Backups:    backups,
+	}
+}
+
+func (s *Server) onTrackEvent(snap tracker.RoomSnapshot) {
+	s.mu.RLock()
+	meta := s.devices[snap.DID]
+	s.mu.RUnlock()
+
+	if s.mqttClient != nil && meta != nil {
+		s.mqttClient.PublishRoomSnapshot(meta.Serial, meta.Name, meta.Area, meta.Model, snap)
+	}
+	hub := s.Snapshot()
+	ds := s.deviceState(snap.DID)
+	s.broadcast(map[string]any{
+		"type":               "device_updated",
+		"did":                snap.DID,
+		"device":             ds,
+		"total_people_count": hub.TotalPeopleCount,
+		"multiple_people":    hub.MultiplePeople,
+	})
+}
+
+func (s *Server) broadcast(msg any) {
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	text := string(raw)
+	s.wsMu.RLock()
+	clients := make([]*ws.Conn, 0, len(s.wsClients))
+	for c := range s.wsClients {
+		clients = append(clients, c)
+	}
+	s.wsMu.RUnlock()
+
+	for _, c := range clients {
+		if err := c.WriteText(text); err != nil {
+			s.removeWSClient(c)
+		}
+	}
+}
+
+func (s *Server) removeWSClient(c *ws.Conn) {
+	s.wsMu.Lock()
+	delete(s.wsClients, c)
+	s.wsMu.Unlock()
+	_ = c.Close()
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/drivers", s.handleListDrivers)
+	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("GET /api/v1/devices", s.handleListDevices)
+	mux.HandleFunc("POST /api/v1/devices", s.handleRegisterDevices)
+	mux.HandleFunc("POST /api/v1/devices/{did}/occupancy", s.handleSetOccupancy)
+	mux.HandleFunc("POST /api/v1/devices/{did}/lease", s.handleViewerLease)
+	mux.HandleFunc("POST /api/v1/devices/{did}/refresh", s.handleRefreshDevice)
+	mux.HandleFunc("POST /api/v1/devices/{did}/command", s.handleDeviceCommand)
+	mux.HandleFunc("POST /api/v1/devices/{did}/zones/backup", s.handleBackupZones)
+	mux.HandleFunc("POST /api/v1/config", s.handleUpdateConfig)
+	mux.HandleFunc("GET /api/v1/ws", s.handleWS)
+
+	return s.authMiddleware(mux)
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
+	if s.apiToken == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if tok == "" {
+			tok = r.URL.Query().Get("token")
+		}
+		if tok != s.apiToken {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	hub := s.Snapshot()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "ok",
+		"service":            "lumicore",
+		"signed_in":          hub.Session.SignedIn,
+		"device_count":       len(hub.Devices),
+		"supported_models":   s.registry.AllSupportedModels(),
+		"occupancy_gated":    hub.OccupancyGated,
+		"total_people_count": hub.TotalPeopleCount,
+	})
+}
+
+func (s *Server) handleListDrivers(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"drivers":          s.registry.AllInfo(),
+		"supported_models": s.registry.AllSupportedModels(),
+	})
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.cloud.Status())
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Account  string `json:"account"`
+		Password string `json:"password"`
+		Country  string `json:"country"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	st, err := s.cloud.Login(r.Context(), req.Account, req.Password, req.Country)
+	if err != nil {
+		code := http.StatusUnauthorized
+		var ae *aqara.APIError
+		if errors.As(err, &ae) && !ae.HasCode {
+			code = http.StatusBadGateway
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
+		return
+	}
+	s.live.NotifyAuthRestored()
+	go s.refreshAllDevices()
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, _ *http.Request) {
+	if err := s.cloud.Logout(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"signed_in": false})
+}
+
+func (s *Server) handleListDevices(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.Snapshot())
+}
+
+func (s *Server) handleRegisterDevices(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Devices []struct {
+			Serial   string `json:"serial"`
+			Model    string `json:"model"`
+			Driver   string `json:"driver"`
+			Name     string `json:"name"`
+			Area     string `json:"area"`
+			Occupied bool   `json:"occupied"`
+		} `json:"devices"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	registered := make([]DeviceMeta, 0, len(req.Devices))
+	for _, d := range req.Devices {
+		meta, err := s.RegisterDevice(d.Serial, d.Model, d.Driver, d.Name, d.Area, d.Occupied)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		registered = append(registered, meta)
+	}
+	if s.cloud.Status().SignedIn {
+		go s.refreshAllDevices()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": registered})
+}
+
+func (s *Server) handleSetOccupancy(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	var req struct {
+		Occupied bool `json:"occupied"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	s.mu.Lock()
+	if m, ok := s.devices[did]; ok {
+		m.Occupied = req.Occupied
+	}
+	s.mu.Unlock()
+	s.live.SetOccupied(did, req.Occupied)
+	writeJSON(w, http.StatusOK, s.live.Snapshot(did))
+}
+
+func (s *Server) handleViewerLease(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	var req struct {
+		ViewerID string `json:"viewer_id"`
+		Seconds  int    `json:"seconds"`
+		Release  bool   `json:"release"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if req.ViewerID == "" {
+		req.ViewerID = "default"
+	}
+	if req.Release {
+		s.live.ReleaseViewer(did, req.ViewerID)
+	} else {
+		s.live.LeaseViewer(did, req.ViewerID, time.Duration(req.Seconds)*time.Second)
+	}
+	writeJSON(w, http.StatusOK, s.live.Snapshot(did))
+}
+
+func (s *Server) handleRefreshDevice(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	ds, err := s.RefreshDevice(r.Context(), did)
+	if err != nil {
+		status := http.StatusBadGateway
+		if errors.Is(err, aqara.ErrAuth) {
+			status = http.StatusUnauthorized
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, ds)
+}
+
+func (s *Server) handleDeviceCommand(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	var req struct {
+		Command string         `json:"command"`
+		Payload map[string]any `json:"payload"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	switch req.Command {
+	case "refresh":
+		s.handleRefreshDevice(w, r)
+		return
+	case "backup_zones":
+		s.handleBackupZones(w, r)
+		return
+	}
+	s.mu.RLock()
+	drv := s.drivers[did]
+	s.mu.RUnlock()
+	if drv == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown device"})
+		return
+	}
+	if err := drv.HandleCommand(r.Context(), s.cloud, did, req.Command, req.Payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ds, err := s.RefreshDevice(r.Context(), did)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "refresh_error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, ds)
+}
+
+func (s *Server) handleBackupZones(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	zones, err := s.cloud.ListZones(r.Context(), did)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	s.mu.RLock()
+	meta := s.devices[did]
+	s.mu.RUnlock()
+	folder := strings.TrimPrefix(did, "lumi1.")
+	if meta != nil && meta.Serial != "" {
+		folder = strings.ToLower(meta.Serial)
+	}
+	dir := filepath.Join(s.stateDir, "backups", folder)
+	name, err := aqara.WriteBackup(dir, zones, time.Now(), "manual")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.broadcast(map[string]any{"type": "device_updated", "device": s.deviceState(did)})
+	writeJSON(w, http.StatusOK, map[string]any{"backup": name, "zone_count": len(zones)})
+}
+
+func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		OccupancyGated      *bool    `json:"occupancy_gated"`
+		MinSeparationBlocks *float64 `json:"min_separation_blocks"`
+		DwellIncreaseSec    *int     `json:"dwell_increase_sec"`
+		DwellDecreaseSec    *int     `json:"dwell_decrease_sec"`
+		StaleTimeoutSec     *int     `json:"stale_timeout_sec"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if req.OccupancyGated != nil {
+		s.leases.SetOccupancyGated(*req.OccupancyGated)
+	}
+	var fc tracker.FilterConfig
+	if req.MinSeparationBlocks != nil {
+		fc.MinSeparationBlocks = *req.MinSeparationBlocks
+	}
+	if req.DwellIncreaseSec != nil {
+		fc.DwellIncrease = time.Duration(*req.DwellIncreaseSec) * time.Second
+	}
+	if req.DwellDecreaseSec != nil {
+		fc.DwellDecrease = time.Duration(*req.DwellDecreaseSec) * time.Second
+	}
+	if req.StaleTimeoutSec != nil {
+		fc.StaleTimeout = time.Duration(*req.StaleTimeoutSec) * time.Second
+	}
+	s.live.UpdateFilterConfig(fc)
+	s.broadcast(map[string]any{"type": "snapshot", "hub": s.Snapshot()})
+	writeJSON(w, http.StatusOK, s.Snapshot())
+}
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := ws.Upgrade(w, r)
+	if err != nil {
+		return
+	}
+	s.wsMu.Lock()
+	s.wsClients[conn] = struct{}{}
+	s.wsMu.Unlock()
+	defer s.removeWSClient(conn)
+
+	initPayload, _ := json.Marshal(map[string]any{"type": "snapshot", "hub": s.Snapshot()})
+	if err := conn.WriteText(string(initPayload)); err != nil {
+		return
+	}
+
+	for {
+		msg, err := conn.ReadText(60 * time.Second)
+		if err != nil {
+			if err := conn.Ping(); err != nil {
+				return
+			}
+			continue
+		}
+		var cmd struct {
+			Type     string `json:"type"`
+			DID      string `json:"did"`
+			Occupied bool   `json:"occupied"`
+		}
+		if json.Unmarshal([]byte(msg), &cmd) == nil && cmd.Type == "occupancy" && cmd.DID != "" {
+			s.mu.Lock()
+			if m, ok := s.devices[cmd.DID]; ok {
+				m.Occupied = cmd.Occupied
+			}
+			s.mu.Unlock()
+			s.live.SetOccupied(cmd.DID, cmd.Occupied)
+		}
+	}
+}
+
+func (s *Server) refreshAllDevices() {
+	s.mu.RLock()
+	dids := make([]string, 0, len(s.devices))
+	for d := range s.devices {
+		dids = append(dids, d)
+	}
+	s.mu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, did := range dids {
+		if _, err := s.RefreshDevice(ctx, did); err != nil {
+			s.log.Warn("device refresh failed", "did", did, "err", err)
+			if errors.Is(err, aqara.ErrAuth) {
+				return
+			}
+		}
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		s.log.Info("lumicore listening", "addr", addr)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return nil
+	case err := <-errCh:
+		return fmt.Errorf("http server: %w", err)
+	}
+}
