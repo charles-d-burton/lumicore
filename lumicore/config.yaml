@@ -1,7 +1,7 @@
 name: LumiCore
 slug: lumicore
-version: "0.5.0"
-description: Extensible cross-platform Go sidecar for Aqara devices — unlocks FP2 multi-person tracking, interactive 16x20 zone editor, cloud settings, and zone backups alongside local HomeKit/Matter.
+version: "0.6.0"
+description: Universal 2D mmWave presence intelligence sidecar for Home Assistant — works with Aqara FP2 and any local 2D mmWave sensor (LD2450, Everything Presence Lite, Apollo MTR-1) for multi-person tracking, 16x20 zone studio, doorway & furniture discovery.
 url: https://github.com/charles-d-burton/lumicore
 image: ghcr.io/charles-d-burton/lumicore
 arch:

@@ -1,3 +1,15 @@
+## 0.6.0
+
+### Universal 2D mmWave Presence Support (Any Local 2D Radar Sensor)
+- **Built-in `local2d` Driver (100% Local, Zero Cloud Required):** Automatically discovers any Home Assistant 2D mmWave presence sensor exposing `target_N_x` / `target_N_y` coordinate entities (including **Everything Presence Lite**, **Apollo MTR-1**, **ESPHome HLK-LD2450**, and **Screek 2A**) as well as custom feeds pushed via `POST /api/v1/devices/{did}/targets` or WebSocket (`mm`, `cm`, `m`, or `grid` coordinates).
+- **Local 16×20 Virtual Zones & Backups:** Draw detection zones, ignored pet zones, and doorways (`+ Draw Door`) for any local 2D mmWave sensor in LumiCore Studio — persisted locally under `/data/lumicore/local_zones/` with automatic backups.
+- **Full Mixed-Vendor Intelligence:** Local 2D sensors share the exact same split-dot filter, dwell hysteresis, Auto-Door Discovery, **cross-room portals across mixed sensor brands** (e.g., Aqara FP2 ↔ ESPHome LD2450), and Automatic Furniture & Obstacle Detection.
+- **Optional Aqara Cloud Setup:** Added a **Skip Aqara Cloud (Local 2D mmWave sensors only)** option in the Home Assistant config flow so users without Aqara hardware can run LumiCore 100% offline.
+
+### Live Door & Room Transitions + Overlap Double-Count Suppression
+- **Per-Room & Cross-Room Transition Events:** Fires native Home Assistant `event` entities (`event.<room>_door_transition`, `event.lumicore_room_transition`), `binary_sensor.<room>_in_door_transition`, `binary_sensor.lumicore_in_overlapping_transition`, `lumicore_transition` bus events, and a live **Transitions** ticker in LumiCore Studio.
+- **Overlap Double-Count Suppression:** Prevents whole-home `Total People Count` and `Multiple People Detected` from double-counting a single person standing in an overlapping doorway between two sensors (matched via learned portals or shared Entrance/Exit zone names).
+
 ## 0.5.0
 
 ### Automatic Furniture & Room Layout Detection

@@ -486,3 +486,95 @@ func TestAutomaticFurnitureAndObstacleDetection(t *testing.T) {
 		}
 	}
 }
+
+func TestDoorTransitionsAndOverlapDedup(t *testing.T) {
+	officeDID := "local2d.office"
+	hallDID := "local2d.hallway"
+
+	dl := tracker.NewDoorLearner("")
+	dl.SetRoomName(officeDID, "Office")
+	dl.SetRoomName(hallDID, "Hallway")
+
+	officeDoorBlock := aqara.BlockID(2, 2) // col 2.5, row 2.5
+	hallDoorBlock := aqara.BlockID(2, 12)  // col 12.5, row 2.5
+	dl.SetEntranceZones(officeDID, []aqara.Zone{{
+		Name:       "Office Arch",
+		RegionType: aqara.RegionEntrance,
+		BlockList:  []int{officeDoorBlock},
+	}})
+	dl.SetEntranceZones(hallDID, []aqara.Zone{{
+		Name:       "Office Arch",
+		RegionType: aqara.RegionEntrance,
+		BlockList:  []int{hallDoorBlock},
+	}})
+	officeEnt := map[int]struct{}{officeDoorBlock: {}}
+	hallEnt := map[int]struct{}{hallDoorBlock: {}}
+
+	var events []tracker.TransitionEvent
+	dl.SetTransitionCallback(func(ev tracker.TransitionEvent) {
+		events = append(events, ev)
+	})
+
+	t0 := time.Date(2026, 12, 3, 17, 0, 0, 0, time.UTC)
+
+	// 1. Person enters Office through "Office Arch" and walks into the room
+	dl.ObserveFrame(officeDID, t0, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 2.5, Row: 2.5}}, officeEnt)
+	dl.ObserveFrame(officeDID, t0.Add(1*time.Second), []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 5.5, Row: 5.5}}, officeEnt)
+
+	hasType := func(kind, dir string) bool {
+		for _, e := range events {
+			if e.Type == kind && (dir == "" || e.Direction == dir) {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasType(tracker.TransitionDoorZoneEntered, "entering") || !hasType(tracker.TransitionRoomEntered, "entering") {
+		t.Fatalf("expected door_zone_entered & entered events, got %+v", events)
+	}
+
+	// 2. Person walks back to "Office Arch" leaving Office and overlaps into Hallway's "Office Arch"
+	tOverlap := t0.Add(5 * time.Second)
+	dl.ObserveFrame(officeDID, tOverlap, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 2.5, Row: 2.5}}, officeEnt)
+	dl.ObserveFrame(hallDID, tOverlap.Add(300*time.Millisecond), []aqara.RawTarget{{ID: 7, TargetType: 0, Col: 12.5, Row: 2.5}}, hallEnt)
+
+	if !hasType(tracker.TransitionDoorZoneEntered, "leaving") {
+		t.Fatalf("expected leaving door_zone_entered event, got %+v", events)
+	}
+	if !hasType(tracker.TransitionOverlapStarted, "between") {
+		t.Fatalf("expected overlap_started event, got %+v", events)
+	}
+
+	nowOv := tOverlap.Add(500 * time.Millisecond)
+	overlaps := dl.ActiveOverlaps(nowOv)
+	if len(overlaps) != 1 {
+		t.Fatalf("expected 1 active overlap, got %+v", overlaps)
+	}
+	if dedup := dl.OverlapDedupCount(nowOv, map[string]int{officeDID: 1, hallDID: 1}); dedup != 1 {
+		t.Fatalf("expected OverlapDedupCount=1, got %d", dedup)
+	}
+	dl.SetOverlapDedup(false)
+	if dedup := dl.OverlapDedupCount(nowOv, map[string]int{officeDID: 1, hallDID: 1}); dedup != 0 {
+		t.Fatalf("expected OverlapDedupCount=0 when disabled, got %d", dedup)
+	}
+	dl.SetOverlapDedup(true)
+
+	// 3. Person finishes crossing into Hallway (Office track disappears, Hallway walks inward)
+	tDone := tOverlap.Add(4 * time.Second)
+	dl.ObserveFrame(hallDID, tDone, []aqara.RawTarget{{ID: 7, TargetType: 0, Col: 8.5, Row: 6.5}}, hallEnt)
+	dl.ObserveFrame(officeDID, tDone, nil, officeEnt)
+
+	if len(dl.ActiveOverlaps(tDone)) != 0 {
+		t.Fatalf("expected 0 active overlaps after crossing finished")
+	}
+	foundHandoff := false
+	for _, e := range events {
+		if e.Type == tracker.TransitionRoomHandoff && e.FromRoom == "Office" && e.ToRoom == "Hallway" && e.Overlap {
+			foundHandoff = true
+			break
+		}
+	}
+	if !foundHandoff {
+		t.Fatalf("expected overlapping room_transition Office -> Hallway, got %+v", events)
+	}
+}

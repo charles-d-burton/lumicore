@@ -70,13 +70,20 @@ type activeTrack struct {
 	anchorRow      float64
 	anchorAt       time.Time
 	trail          []trackSample
+	inDoorZone     bool
+	doorName       string
+	doorDir        string
+	enteredViaDoor bool
+	emittedEntry   bool
+	inDoorSince    time.Time
 }
 
 type recentExit struct {
-	did   string
-	name  string
-	block int
-	at    time.Time
+	did      string
+	name     string
+	doorName string
+	block    int
+	at       time.Time
 }
 
 type persistedDeviceDoors struct {
@@ -92,27 +99,38 @@ type persistedDeviceDoors struct {
 // DoorLearner observes FP2 radar tracks to discover real doorways while rejecting desks, beds,
 // couches, stationary reflections, and late-join occupancy-gated mid-room spawns.
 type DoorLearner struct {
-	mu            sync.RWMutex
-	filePath      string
-	roomNames     map[string]string                // did -> display name
-	streamStartAt map[string]time.Time             // did -> when live stream became active
-	edgeBlocks    map[string]map[int]struct{}      // did -> Aqara Edge/Wall blocks
-	tracks        map[string]map[int]*activeTrack  // did -> targetID -> track
-	recentExits   []recentExit
-	data          map[string]*persistedDeviceDoors // did -> persisted stats
-	dirty         bool
-	lastSaveAt    time.Time
+	mu                 sync.RWMutex
+	filePath           string
+	roomNames          map[string]string                // did -> display name
+	streamStartAt      map[string]time.Time             // did -> when live stream became active
+	edgeBlocks         map[string]map[int]struct{}      // did -> Aqara Edge/Wall blocks
+	doorZoneNames      map[string]map[int]string        // did -> block -> Entrance/Exit zone name
+	tracks             map[string]map[int]*activeTrack  // did -> targetID -> track
+	recentExits        []recentExit
+	activeOverlaps     map[string]*ActiveOverlap        // pairKey -> active overlap
+	recentTransitions  []TransitionEvent
+	lastRoomTransition map[string]*TransitionEvent      // did -> most recent transition
+	onTransition       TransitionCallback
+	overlapDedup       bool
+	eventSeq           uint64
+	data               map[string]*persistedDeviceDoors // did -> persisted stats
+	dirty              bool
+	lastSaveAt         time.Time
 }
 
 // NewDoorLearner creates a DoorLearner backed by filePath (empty disables disk persistence).
 func NewDoorLearner(filePath string) *DoorLearner {
 	dl := &DoorLearner{
-		filePath:      filePath,
-		roomNames:     make(map[string]string),
-		streamStartAt: make(map[string]time.Time),
-		edgeBlocks:    make(map[string]map[int]struct{}),
-		tracks:        make(map[string]map[int]*activeTrack),
-		data:          make(map[string]*persistedDeviceDoors),
+		filePath:           filePath,
+		roomNames:          make(map[string]string),
+		streamStartAt:      make(map[string]time.Time),
+		edgeBlocks:         make(map[string]map[int]struct{}),
+		doorZoneNames:      make(map[string]map[int]string),
+		tracks:             make(map[string]map[int]*activeTrack),
+		activeOverlaps:     make(map[string]*ActiveOverlap),
+		lastRoomTransition: make(map[string]*TransitionEvent),
+		overlapDedup:       true,
+		data:               make(map[string]*persistedDeviceDoors),
 	}
 	dl.load()
 	return dl
@@ -177,8 +195,8 @@ func (dl *DoorLearner) ensureLocked(did string) *persistedDeviceDoors {
 // ObserveFrame ingests valid (non-interference, non-ignored) person targets for one device.
 // Returns exitedAtDoor=true if a walking track just exited at a confirmed/learned doorway.
 func (dl *DoorLearner) ObserveFrame(did string, now time.Time, targets []aqara.RawTarget, entranceBlocks map[int]struct{}) (exitedAtDoor bool) {
+	var emitted []TransitionEvent
 	dl.mu.Lock()
-	defer dl.mu.Unlock()
 
 	tmap := dl.tracks[did]
 	if tmap == nil {
@@ -247,6 +265,7 @@ func (dl *DoorLearner) ObserveFrame(did string, now time.Time, targets []aqara.R
 			if cut > 0 {
 				tr.trail = append([]trackSample(nil), tr.trail[cut:]...)
 			}
+			emitted = append(emitted, dl.updateTrackDoorStateLocked(did, tgt.ID, tr, b, now, false, entranceBlocks)...)
 		} else {
 			tr := &activeTrack{
 				firstCol:      tgt.Col,
@@ -264,7 +283,10 @@ func (dl *DoorLearner) ObserveFrame(did string, now time.Time, targets []aqara.R
 				trail:         []trackSample{{col: tgt.Col, row: tgt.Row, at: now}},
 			}
 			tmap[tgt.ID] = tr
-			dl.matchCrossRoomEntryLocked(did, b, now)
+			emitted = append(emitted, dl.updateTrackDoorStateLocked(did, tgt.ID, tr, b, now, true, entranceBlocks)...)
+			if ev := dl.matchCrossRoomEntryLocked(did, b, tr.doorName, now); ev != nil {
+				emitted = append(emitted, *ev)
+			}
 		}
 	}
 
@@ -274,30 +296,66 @@ func (dl *DoorLearner) ObserveFrame(did string, now time.Time, targets []aqara.R
 			continue
 		}
 		if now.Sub(tr.lastAt) >= doorTrackTimeout {
-			if dl.finalizeTrackLocked(did, tr, entranceBlocks) {
+			atDoor, ev := dl.finalizeTrackLocked(did, id, tr, entranceBlocks)
+			if atDoor {
 				exitedAtDoor = true
+			}
+			if ev != nil {
+				emitted = append(emitted, *ev)
 			}
 			delete(tmap, id)
 		}
 	}
 
+	emitted = append(emitted, dl.evaluateOverlapsLocked(now)...)
 	dl.pruneRecentExitsLocked(now)
 	dl.maybeSaveLocked(now, false)
+	dl.mu.Unlock()
+
+	dl.dispatchTransitions(emitted)
 	return exitedAtDoor
 }
 
 // FlushDevice finalizes all active tracks for did (e.g. when local room occupancy clears).
 func (dl *DoorLearner) FlushDevice(did string, now time.Time, entranceBlocks map[int]struct{}) {
+	var emitted []TransitionEvent
 	dl.mu.Lock()
-	defer dl.mu.Unlock()
 	tmap := dl.tracks[did]
 	for id, tr := range tmap {
-		dl.finalizeTrackLocked(did, tr, entranceBlocks)
+		if _, ev := dl.finalizeTrackLocked(did, id, tr, entranceBlocks); ev != nil {
+			emitted = append(emitted, *ev)
+		}
 		delete(tmap, id)
 	}
 	delete(dl.streamStartAt, did)
+	emitted = append(emitted, dl.evaluateOverlapsLocked(now)...)
 	dl.pruneRecentExitsLocked(now)
 	dl.maybeSaveLocked(now, true)
+	dl.mu.Unlock()
+
+	dl.dispatchTransitions(emitted)
+}
+
+// Tick expires stale tracks and resolves any ended overlapping transitions even when frames pause.
+func (dl *DoorLearner) Tick(now time.Time) {
+	var emitted []TransitionEvent
+	dl.mu.Lock()
+	for did, tmap := range dl.tracks {
+		for id, tr := range tmap {
+			if now.Sub(tr.lastAt) >= doorTrackTimeout {
+				if _, ev := dl.finalizeTrackLocked(did, id, tr, nil); ev != nil {
+					emitted = append(emitted, *ev)
+				}
+				delete(tmap, id)
+			}
+		}
+	}
+	emitted = append(emitted, dl.evaluateOverlapsLocked(now)...)
+	dl.pruneRecentExitsLocked(now)
+	dl.maybeSaveLocked(now, false)
+	dl.mu.Unlock()
+
+	dl.dispatchTransitions(emitted)
 }
 
 func (tr *activeTrack) recentExitTravel() float64 {
@@ -313,10 +371,36 @@ func (tr *activeTrack) recentExitTravel() float64 {
 	return best
 }
 
-func (dl *DoorLearner) finalizeTrackLocked(did string, tr *activeTrack, entranceBlocks map[int]struct{}) bool {
+func (dl *DoorLearner) finalizeTrackLocked(did string, targetID int, tr *activeTrack, entranceBlocks map[int]struct{}) (bool, *TransitionEvent) {
 	lifetime := tr.lastAt.Sub(tr.firstAt)
 	if lifetime < doorMinLifetime || tr.maxTravel < doorMinTravelBlocks {
-		return false
+		// Still emit an exit transition if the target disappeared right inside a named/explicit Entrance/Exit zone
+		if tr.inDoorZone && tr.doorDir == "leaving" {
+			name := dl.roomLabelLocked(did)
+			dn := tr.doorName
+			if dn == "" {
+				dn, _ = dl.doorNameForBlockLocked(did, tr.lastBlock, entranceBlocks)
+			}
+			dl.recentExits = append(dl.recentExits, recentExit{
+				did:      did,
+				name:     name,
+				doorName: dn,
+				block:    tr.lastBlock,
+				at:       tr.lastAt,
+			})
+			ev := dl.recordTransitionLocked(TransitionEvent{
+				Type:      TransitionRoomExited,
+				Timestamp: tr.lastAt,
+				DID:       did,
+				Room:      name,
+				DoorName:  dn,
+				Direction: "leaving",
+				Block:     tr.lastBlock,
+				TrackID:   targetID,
+			})
+			return true, &ev
+		}
+		return false, nil
 	}
 	d := dl.ensureLocked(did)
 	recorded := false
@@ -343,29 +427,49 @@ func (dl *DoorLearner) finalizeTrackLocked(did string, tr *activeTrack, entrance
 		}
 		recorded = true
 
-		name := dl.roomNames[did]
-		if name == "" {
-			name = did
+		name := dl.roomLabelLocked(did)
+		dn := tr.doorName
+		if dn == "" {
+			if n, ok := dl.doorNameForBlockLocked(did, exitBlock, entranceBlocks); ok {
+				dn = n
+			} else if n, ok := dl.doorNameForBlockLocked(did, tr.lastBlock, entranceBlocks); ok {
+				dn = n
+			}
 		}
 		// Use tr.lastAt (exact moment radar dot vanished), NOT FlushDevice's delayed timestamp!
 		dl.recentExits = append(dl.recentExits, recentExit{
-			did:   did,
-			name:  name,
-			block: exitBlock,
-			at:    tr.lastAt,
+			did:      did,
+			name:     name,
+			doorName: dn,
+			block:    exitBlock,
+			at:       tr.lastAt,
 		})
 		if recorded {
 			d.TotalEvents++
 			dl.dirty = true
 		}
-		return dl.isDoorBlockLocked(did, exitBlock, entranceBlocks) || dl.isDoorBlockLocked(did, tr.lastBlock, entranceBlocks)
+		atDoor := tr.inDoorZone || dl.isDoorBlockLocked(did, exitBlock, entranceBlocks) || dl.isDoorBlockLocked(did, tr.lastBlock, entranceBlocks)
+		if atDoor {
+			ev := dl.recordTransitionLocked(TransitionEvent{
+				Type:      TransitionRoomExited,
+				Timestamp: tr.lastAt,
+				DID:       did,
+				Room:      name,
+				DoorName:  dn,
+				Direction: "leaving",
+				Block:     exitBlock,
+				TrackID:   targetID,
+			})
+			return true, &ev
+		}
+		return false, nil
 	}
 
 	if recorded {
 		d.TotalEvents++
 		dl.dirty = true
 	}
-	return false
+	return false, nil
 }
 
 // projectExitBlockLocked extrapolates the final walking velocity vector forward by ~0.6s
@@ -460,11 +564,8 @@ func (dl *DoorLearner) stepTowardBoundaryLocked(did string, startCol, startRow, 
 	return best
 }
 
-func (dl *DoorLearner) matchCrossRoomEntryLocked(entryDID string, entryBlock int, entryAt time.Time) {
-	entryName := dl.roomNames[entryDID]
-	if entryName == "" {
-		entryName = entryDID
-	}
+func (dl *DoorLearner) matchCrossRoomEntryLocked(entryDID string, entryBlock int, entryDoor string, entryAt time.Time) *TransitionEvent {
+	entryName := dl.roomLabelLocked(entryDID)
 	for i := len(dl.recentExits) - 1; i >= 0; i-- {
 		ex := dl.recentExits[i]
 		if ex.did == entryDID {
@@ -490,8 +591,27 @@ func (dl *DoorLearner) matchCrossRoomEntryLocked(entryDID string, entryBlock int
 
 		dl.dirty = true
 		dl.recentExits = append(dl.recentExits[:i], dl.recentExits[i+1:]...)
-		return
+
+		handoffMS := delta.Milliseconds()
+		if handoffMS < 0 {
+			handoffMS = 0
+		}
+		ev := dl.recordTransitionLocked(TransitionEvent{
+			Type:      TransitionRoomHandoff,
+			Timestamp: entryAt,
+			Direction: "between",
+			FromDID:   ex.did,
+			FromRoom:  ex.name,
+			FromDoor:  ex.doorName,
+			ToDID:     entryDID,
+			ToRoom:    entryName,
+			ToDoor:    entryDoor,
+			HandoffMS: handoffMS,
+			Overlap:   false,
+		})
+		return &ev
 	}
+	return nil
 }
 
 func (dl *DoorLearner) pruneRecentExitsLocked(now time.Time) {

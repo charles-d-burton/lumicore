@@ -17,6 +17,7 @@ import (
 	"github.com/charles-d-burton/lumicore/internal/aqara"
 	"github.com/charles-d-burton/lumicore/internal/devices"
 	"github.com/charles-d-burton/lumicore/internal/devices/fp2"
+	"github.com/charles-d-burton/lumicore/internal/devices/local2d"
 	"github.com/charles-d-burton/lumicore/internal/mqtt"
 	"github.com/charles-d-burton/lumicore/internal/server"
 	"github.com/charles-d-burton/lumicore/internal/tracker"
@@ -49,6 +50,7 @@ type AppOptions struct {
 func buildRegistry() (*devices.Registry, error) {
 	return devices.NewDefaultRegistry(
 		fp2.New(),
+		local2d.New(),
 	)
 }
 

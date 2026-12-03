@@ -13,6 +13,7 @@ import (
 	"github.com/charles-d-burton/lumicore/internal/aqara"
 	"github.com/charles-d-burton/lumicore/internal/devices"
 	"github.com/charles-d-burton/lumicore/internal/devices/fp2"
+	"github.com/charles-d-burton/lumicore/internal/devices/local2d"
 )
 
 type stubDriver struct {
@@ -170,5 +171,76 @@ func TestFP2DriverRefreshAndCommands(t *testing.T) {
 	}
 	if rep := learner.Report(did); rep.TotalEvents != 0 {
 		t.Fatalf("expected 0 events after ResetLearned, got %+v", rep)
+	}
+}
+
+func TestLocal2DDriverZonesAndLearner(t *testing.T) {
+	drv := local2d.New()
+	drv.AttachStateDir(t.TempDir())
+
+	info := drv.Info()
+	if info.Name != "local2d" || !info.SupportsLiveTrack {
+		t.Fatalf("unexpected local2d info: %+v", info)
+	}
+	for _, ent := range info.Entities {
+		if ent.RequiresCloud {
+			t.Fatalf("local2d entity %q should not require cloud", ent.Key)
+		}
+	}
+
+	// Verify registry resolves LD2450 / Everything Presence Lite / Apollo MTR-1 to local2d
+	reg, err := devices.NewDefaultRegistry(fp2.New(), drv)
+	if err != nil {
+		t.Fatalf("NewDefaultRegistry failed: %v", err)
+	}
+	for _, model := range []string{"LD2450", "hlk-ld2450", "EVERYTHING-PRESENCE-LITE", "MTR-1", "SCREEK-2A", "LOCAL-2D"} {
+		resolved, ok := reg.Resolve(model, "", "")
+		if !ok || resolved.Info().Name != "local2d" {
+			t.Fatalf("expected local2d for model %q, got %v ok=%v", model, resolved, ok)
+		}
+	}
+
+	did := "local2d.office_ep_lite"
+	ctx := context.Background()
+
+	// Save, update, refresh, and delete local 16x20 zones with nil Aqara client
+	zones, err := drv.SaveZone(did, aqara.Zone{
+		Name:        "Desk",
+		RegionType:  aqara.RegionDetection,
+		ColorID:     1,
+		Sensitivity: 2,
+		BlockList:   []int{25, 26, 41, 42},
+	}, true)
+	if err != nil || len(zones) != 1 || zones[0].RangeID != 1 {
+		t.Fatalf("SaveZone new failed: zones=%+v err=%v", zones, err)
+	}
+
+	zones[0].Name = "Standing Desk"
+	zones, err = drv.SaveZone(did, zones[0], false)
+	if err != nil || len(zones) != 1 || zones[0].Name != "Standing Desk" {
+		t.Fatalf("SaveZone update failed: zones=%+v err=%v", zones, err)
+	}
+
+	res, err := drv.Refresh(ctx, nil, did)
+	if err != nil || len(res.Zones) != 1 || res.Zones[0].Name != "Standing Desk" {
+		t.Fatalf("Refresh offline failed: res=%+v err=%v", res, err)
+	}
+
+	// Learner ApplyLearned creates a local Entrance/Exit zone offline (cloud == nil)
+	if err := drv.ApplyLearned(ctx, nil, did, map[string]any{
+		"name":   "Office Door",
+		"blocks": []int{17, 18},
+	}); err != nil {
+		t.Fatalf("ApplyLearned failed: %v", err)
+	}
+	res, err = drv.Refresh(ctx, nil, did)
+	if err != nil || len(res.Zones) != 2 || res.Zones[1].RegionType != aqara.RegionEntrance || res.Zones[1].Name != "Office Door" {
+		t.Fatalf("expected local Entrance/Exit zone after ApplyLearned, got %+v err=%v", res.Zones, err)
+	}
+
+	// Delete zone
+	zones, err = drv.DeleteZone(did, 1)
+	if err != nil || len(zones) != 1 || zones[0].RangeID != 2 {
+		t.Fatalf("DeleteZone failed: zones=%+v err=%v", zones, err)
 	}
 }

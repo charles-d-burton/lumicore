@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from typing import Any
 
 import aiohttp
@@ -22,15 +23,24 @@ from .const import (
     CONF_DAEMON_URL,
     DEFAULT_SUPPORTED_MODELS,
     DOMAIN,
+    EVENT_TRANSITION,
     OPT_AUTO_SYNC_ZONE_NAMES,
     OPT_DWELL_DECREASE,
     OPT_DWELL_INCREASE,
     OPT_MIN_SEPARATION,
     OPT_OCCUPANCY_GATED,
+    OPT_OVERLAP_DEDUP,
     OPT_STALE_TIMEOUT,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Matches standard 2D mmWave target coordinate sensors across ESPHome LD2450,
+# Everything Presence Lite, Apollo MTR-1, Screek 2A, and custom radar integrations.
+_TARGET_COORD_RE = re.compile(
+    r"target[_\s-]*(\d+)[_\s-]*(x|y)(?:[_\s-]*(?:coord|coordinate|pos|position))?$",
+    re.IGNORECASE,
+)
 
 
 def signal_updated(entry_id: str) -> str:
@@ -39,6 +49,10 @@ def signal_updated(entry_id: str) -> str:
 
 def signal_devices_changed(entry_id: str) -> str:
     return f"{DOMAIN}_{entry_id}_devices_changed"
+
+
+def signal_transition(entry_id: str) -> str:
+    return f"{DOMAIN}_{entry_id}_transition"
 
 
 class LumiCoreCoordinator:
@@ -65,6 +79,7 @@ class LumiCoreCoordinator:
         self._ws_task: asyncio.Task[None] | None = None
         self._unsubs: list[CALLBACK_TYPE] = []
         self._did_to_local_entities: dict[str, list[str]] = {}
+        self._did_to_xy_targets: dict[str, dict[int, dict[str, str]]] = {}
         self._reauth_triggered = False
         self._has_connected_once = False
 
@@ -138,6 +153,7 @@ class LumiCoreCoordinator:
             k: opts[k]
             for k in (
                 OPT_OCCUPANCY_GATED,
+                OPT_OVERLAP_DEDUP,
                 OPT_MIN_SEPARATION,
                 OPT_DWELL_INCREASE,
                 OPT_DWELL_DECREASE,
@@ -174,19 +190,56 @@ class LumiCoreCoordinator:
             unsub()
         self._unsubs.clear()
         self._did_to_local_entities.clear()
+        self._did_to_xy_targets.clear()
 
         devices_payload: list[dict[str, Any]] = []
         for device in dev_reg.devices.values():
-            model = str(device.model or "").strip().upper()
-            if model not in supported_models or not device.serial_number:
-                continue
             # Skip our own LumiCore devices to prevent self-discovery loops.
             if any(ident[0] == DOMAIN for ident in device.identifiers):
                 continue
-            serial = device.serial_number.strip().upper()
-            if len(serial) != 12:
+
+            dev_entities = list(er.async_entries_for_device(ent_reg, device.id))
+            model = str(device.model or "").strip().upper()
+            serial_raw = str(device.serial_number or "").strip().upper()
+
+            is_aqara_match = (
+                model in supported_models
+                and model not in ("LOCAL-2D", "LD2450", "HLK-LD2450", "EVERYTHING-PRESENCE-LITE", "MTR-1", "SCREEK-2A")
+                and len(serial_raw) == 12
+            )
+
+            # Check if this device exposes 2D mmWave target X/Y coordinate sensors (LD2450, EPL, MTR-1, etc.)
+            xy_targets: dict[int, dict[str, str]] = {}
+            if not is_aqara_match:
+                for ent in dev_entities:
+                    if ent.domain != "sensor" or ent.disabled_by is not None:
+                        continue
+                    for candidate in (ent.entity_id, ent.original_name or "", ent.name or ""):
+                        m = _TARGET_COORD_RE.search(candidate)
+                        if m:
+                            tid = int(m.group(1))
+                            axis = m.group(2).lower()
+                            xy_targets.setdefault(tid, {})[axis] = ent.entity_id
+                            break
+                xy_targets = {
+                    tid: axes
+                    for tid, axes in xy_targets.items()
+                    if "x" in axes and "y" in axes
+                }
+
+            if not is_aqara_match and not xy_targets:
                 continue
-            did = f"lumi1.{serial.lower()}"
+
+            if is_aqara_match:
+                serial = serial_raw
+                did = f"lumi1.{serial.lower()}"
+                driver_override = ""
+            else:
+                serial = f"local2d.{device.id[:12]}"
+                did = serial
+                driver_override = "local2d"
+                model = model or "LOCAL-2D"
+
             area_name = ""
             if device.area_id:
                 area = area_reg.async_get_area(device.area_id)
@@ -195,7 +248,7 @@ class LumiCoreCoordinator:
 
             local_ent_entries = [
                 ent
-                for ent in er.async_entries_for_device(ent_reg, device.id)
+                for ent in dev_entities
                 if ent.domain == "binary_sensor" and ent.disabled_by is None
             ]
             local_binary = [ent.entity_id for ent in local_ent_entries]
@@ -222,7 +275,8 @@ class LumiCoreCoordinator:
                 {
                     "serial": serial,
                     "model": model,
-                    "name": device.name_by_user or device.name or f"Aqara {serial[-4:]}",
+                    "driver": driver_override,
+                    "name": device.name_by_user or device.name or f"Presence {serial[-4:]}",
                     "area": area_name,
                     "occupied": self._is_did_occupied(did),
                     "local_entities": local_entities_meta,
@@ -232,6 +286,16 @@ class LumiCoreCoordinator:
                 self._unsubs.append(
                     async_track_state_change_event(
                         self.hass, local_binary, self._make_occupancy_handler(did)
+                    )
+                )
+            if xy_targets:
+                self._did_to_xy_targets[did] = xy_targets
+                coord_ids = [
+                    eid for axes in xy_targets.values() for eid in (axes["x"], axes["y"])
+                ]
+                self._unsubs.append(
+                    async_track_state_change_event(
+                        self.hass, coord_ids, self._make_targets_handler(did)
                     )
                 )
 
@@ -304,6 +368,57 @@ class LumiCoreCoordinator:
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Failed to push occupancy for %s: %s", did, err)
 
+    def _make_targets_handler(self, did: str):
+        @callback
+        def _handle(_event: Event) -> None:
+            targets = self._collect_local_targets(did)
+            self.hass.async_create_task(self._async_push_targets(did, targets))
+
+        return _handle
+
+    def _collect_local_targets(self, did: str) -> list[dict[str, Any]]:
+        targets: list[dict[str, Any]] = []
+        for tid, axes in sorted(self._did_to_xy_targets.get(did, {}).items()):
+            sx = self.hass.states.get(axes["x"])
+            sy = self.hass.states.get(axes["y"])
+            if sx is None or sy is None:
+                continue
+            try:
+                x_val = float(sx.state)
+                y_val = float(sy.state)
+            except (TypeError, ValueError):
+                continue
+            # LD2450/ESPHome reports (0, 0) for inactive target slots
+            if x_val == 0.0 and y_val == 0.0:
+                continue
+            unit = str(
+                sx.attributes.get("unit_of_measurement")
+                or sy.attributes.get("unit_of_measurement")
+                or "mm"
+            ).strip().lower()
+            if unit not in ("mm", "cm", "m", "grid"):
+                unit = "mm"
+            targets.append({"id": tid, "x": x_val, "y": y_val, "unit": unit})
+        return targets
+
+    async def _async_push_targets(
+        self, did: str, targets: list[dict[str, Any]]
+    ) -> None:
+        if self._ws is not None and not self._ws.closed:
+            try:
+                await self._ws.send_json(
+                    {"type": "targets", "did": did, "targets": targets}
+                )
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            await self.async_request(
+                "POST", f"/api/v1/devices/{did}/targets", {"targets": targets}
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Failed to push targets for %s: %s", did, err)
+
     async def _ws_loop(self) -> None:
         ws_url = self.base_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/api/v1/ws"
         backoff = 2
@@ -367,10 +482,32 @@ class LumiCoreCoordinator:
                     self.hub["total_people_count"] = msg["total_people_count"]
                 if "multiple_people" in msg:
                     self.hub["multiple_people"] = msg["multiple_people"]
+                if "overlap_dedup_count" in msg:
+                    self.hub["overlap_dedup_count"] = msg["overlap_dedup_count"]
+                if "active_overlaps" in msg:
+                    self.hub["active_overlaps"] = msg["active_overlaps"]
                 if not existed:
                     async_dispatcher_send(self.hass, signal_devices_changed(self.entry.entry_id))
                 self._check_reauth()
                 async_dispatcher_send(self.hass, signal_updated(self.entry.entry_id))
+        elif msg_type == "transition" and isinstance(msg.get("event"), dict):
+            ev = msg["event"]
+            if "total_people_count" in msg:
+                self.hub["total_people_count"] = msg["total_people_count"]
+            if "multiple_people" in msg:
+                self.hub["multiple_people"] = msg["multiple_people"]
+            if "overlap_dedup_count" in msg:
+                self.hub["overlap_dedup_count"] = msg["overlap_dedup_count"]
+            if "active_overlaps" in msg:
+                self.hub["active_overlaps"] = msg["active_overlaps"]
+            history = self.hub.setdefault("recent_transitions", [])
+            if isinstance(history, list):
+                history.append(ev)
+                if len(history) > 25:
+                    del history[:-25]
+            self.hass.bus.async_fire(EVENT_TRANSITION, ev)
+            async_dispatcher_send(self.hass, signal_transition(self.entry.entry_id), ev)
+            async_dispatcher_send(self.hass, signal_updated(self.entry.entry_id))
         elif msg_type == "zone_renamed":
             self._handle_zone_renamed(msg)
 

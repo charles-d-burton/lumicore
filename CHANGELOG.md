@@ -3,6 +3,15 @@
 All notable changes to **LumiCore** are documented in this file.
 *(The Home Assistant App changelog is also mirrored in [`lumicore/CHANGELOG.md`](lumicore/CHANGELOG.md) so Home Assistant Supervisor displays release notes directly in the Apps UI.)*
 
+## [0.6.0] - 2026-12-03
+
+### Added
+- **Universal 2D mmWave Presence Support (`local2d` driver):** Auto-discovers any Home Assistant 2D radar sensor with `target_N_x`/`target_N_y` coordinate sensors (Everything Presence Lite, Apollo MTR-1, ESPHome HLK-LD2450, Screek 2A) and supports direct coordinate ingestion over HTTP (`POST /api/v1/devices/{did}/targets`) and WebSocket (`mm`, `cm`, `m`, `grid`).
+- **Local 16×20 Virtual Zones:** Non-cloud 2D radar sensors now support full 16×20 zone painting, ignored pet zones, `+ Draw Door`, automatic doorway/furniture discovery, and cross-room portals alongside Aqara FP2s — stored locally with zero cloud dependency.
+- **Optional Aqara Cloud Login:** Users with local 2D mmWave sensors can skip Aqara Cloud authentication during setup and run LumiCore 100% locally.
+- **Live Door & Room Transition Reporting:** Added native Home Assistant `event` entities (`event.<room>_door_transition` for `door_zone_entered`/`door_zone_exited`/`entered`/`exited` with `direction` and `door_name`, and hub `event.lumicore_room_transition` for `room_transition`/`overlap_started`/`overlap_ended`), `binary_sensor.<room>_in_door_transition`, `binary_sensor.lumicore_in_overlapping_transition`, `lumicore_transition` HA bus events, `GET /api/v1/transitions`, and a live **Transitions** feed in LumiCore Studio.
+- **Overlap Double-Count Suppression:** Automatically deduplicates whole-home `Total People Count` and `Multiple People Detected` when two linked or identically named overlapping doorway zones simultaneously detect the same person mid-crossing (enabled by default, toggleable in Options).
+
 ## [0.5.0] - 2026-12-03
 
 ### Added

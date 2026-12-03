@@ -359,7 +359,7 @@
 <main id="main-layout">
   <!-- Devices -->
   <section class="card area-devices">
-    <h2>Aqara Devices</h2>
+    <h2>Presence Sensors</h2>
     <div id="device-list" class="device-list">
       <div class="empty">Loading devices...</div>
     </div>
@@ -368,25 +368,27 @@
   <!-- Device Controls -->
   <section class="card area-controls" id="settings-card" style="display:none;">
     <h2>Device Controls</h2>
-    <div class="field-row">
-      <span>Sensitivity</span>
-      <select id="ctrl-sensitivity">
-        <option value="Low">Low</option>
-        <option value="Medium">Medium</option>
-        <option value="High">High</option>
-      </select>
-    </div>
-    <div class="field-row">
-      <span>Approach Distance</span>
-      <select id="ctrl-approach">
-        <option value="Far">Far</option>
-        <option value="Middle">Middle</option>
-        <option value="Close">Close</option>
-      </select>
-    </div>
-    <div class="field-row">
-      <span>AI Person Detection</span>
-      <input type="checkbox" id="ctrl-ai" />
+    <div id="aqara-only-controls">
+      <div class="field-row">
+        <span>Sensitivity</span>
+        <select id="ctrl-sensitivity">
+          <option value="Low">Low</option>
+          <option value="Medium">Medium</option>
+          <option value="High">High</option>
+        </select>
+      </div>
+      <div class="field-row">
+        <span>Approach Distance</span>
+        <select id="ctrl-approach">
+          <option value="Far">Far</option>
+          <option value="Middle">Middle</option>
+          <option value="Close">Close</option>
+        </select>
+      </div>
+      <div class="field-row">
+        <span>AI Person Detection</span>
+        <input type="checkbox" id="ctrl-ai" />
+      </div>
     </div>
     <div class="btn-group" style="margin-top:10px;">
       <button id="btn-refresh">Refresh</button>
@@ -501,6 +503,16 @@
         Learning seating spots and solid obstacles...
       </div>
       <div id="furniture-list" class="zone-list" style="max-height:190px;"></div>
+    </div>
+
+    <div id="transitions-panel" style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <h2 style="margin:0;">Live Transitions</h2>
+        <span id="overlap-badge" class="pill" style="display:none;font-size:11px;padding:2px 8px;"></span>
+      </div>
+      <div id="transitions-list" class="zone-list" style="max-height:190px;">
+        <div class="empty" style="padding:10px 6px;">No doorway or cross-room transitions yet.</div>
+      </div>
     </div>
   </section>
 </main>
@@ -680,7 +692,71 @@
     const pa = $("pill-auth");
     pa.textContent = signedIn ? `Aqara: ${hub.session.country || "OK"}` : "Not signed in";
     pa.className = "pill " + (signedIn ? "ok" : "err");
-    $("pill-people").textContent = `Total People: ${hub.total_people_count || 0}`;
+    const dedup = hub.overlap_dedup_count || 0;
+    $("pill-people").textContent = dedup > 0
+      ? `Total People: ${hub.total_people_count || 0} (-${dedup} overlap)`
+      : `Total People: ${hub.total_people_count || 0}`;
+    renderTransitions();
+  }
+
+  function renderTransitions() {
+    const list = $("transitions-list");
+    const badge = $("overlap-badge");
+    if (!list || !hub) return;
+    const overlaps = hub.active_overlaps || [];
+    if (overlaps.length > 0) {
+      badge.style.display = "inline-flex";
+      badge.className = "pill live";
+      badge.textContent = overlaps.map((o) => `${o.from_room} ↔ ${o.to_room}`).join(", ");
+    } else {
+      badge.style.display = "none";
+    }
+    const items = (hub.recent_transitions || []).slice().reverse().slice(0, 12);
+    if (!items.length) {
+      list.innerHTML = '<div class="empty" style="padding:10px 6px;">No doorway or cross-room transitions yet.</div>';
+      return;
+    }
+    const icons = {
+      entered: "➡️",
+      exited: "⬅️",
+      door_zone_entered: "🚪",
+      door_zone_exited: "🚶",
+      room_transition: "🔀",
+      overlap_started: "↔️",
+      overlap_ended: "✅",
+    };
+    list.innerHTML = "";
+    for (const ev of items) {
+      const row = document.createElement("div");
+      row.className = "zone-row";
+      row.style.cursor = "default";
+      const icon = icons[ev.type] || "•";
+      let title = ev.type;
+      let sub = "";
+      if (ev.from_room && ev.to_room) {
+        title = `${icon} ${ev.from_room} → ${ev.to_room}`;
+        const bits = [];
+        if (ev.type === "overlap_started") bits.push("In overlapping doorway");
+        else if (ev.type === "overlap_ended") bits.push("Overlap cleared");
+        else if (ev.overlap) bits.push("Overlapping handoff");
+        else bits.push("Room handoff");
+        if (ev.handoff_ms) bits.push(`${(ev.handoff_ms / 1000).toFixed(1)}s`);
+        sub = bits.join(" · ");
+      } else {
+        const door = ev.door_name || "Doorway";
+        const room = ev.room || ev.did || "";
+        const dir = ev.direction ? ` (${ev.direction})` : "";
+        title = `${icon} ${room}: ${ev.type.replace(/_/g, " ")}${dir}`;
+        sub = door;
+      }
+      const ts = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
+      row.innerHTML = `
+        <span style="display:flex;flex-direction:column;min-width:0;flex:1;">
+          <span style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(title)}</span>
+          <span style="font-size:11px;color:var(--muted);">${esc(sub)}${ts ? " · " + esc(ts) : ""}</span>
+        </span>`;
+      list.appendChild(row);
+    }
   }
 
   function renderDevices() {
@@ -773,6 +849,10 @@
     $("active-title").textContent = dev.meta.name || dev.meta.did;
     $("active-sub").textContent = `${dev.meta.model || "FP2"} · ${dev.meta.did} · Status: ${dev.tracking.cloud_status} · People: ${dev.tracking.people_count} (raw: ${dev.tracking.raw_target_count})`;
 
+    const isLocal2D = dev.meta.driver === "local2d";
+    $("aqara-only-controls").style.display = isLocal2D ? "none" : "block";
+    $("btn-ai-learn").style.display = isLocal2D ? "none" : "inline-block";
+    $("btn-live-lease").style.display = isLocal2D ? "none" : "inline-block";
     if (dev.values.sensitivity) $("ctrl-sensitivity").value = dev.values.sensitivity;
     if (dev.values.approach_distance) $("ctrl-approach").value = dev.values.approach_distance;
     $("ctrl-ai").checked = Boolean(dev.values.ai_detection);
@@ -1160,8 +1240,18 @@
         } else if (msg.type === "device_updated" && msg.device && hub) {
           hub.devices[msg.device.meta.did] = msg.device;
           if (typeof msg.total_people_count === "number") hub.total_people_count = msg.total_people_count;
+          if (typeof msg.overlap_dedup_count === "number") hub.overlap_dedup_count = msg.overlap_dedup_count;
+          if (Array.isArray(msg.active_overlaps)) hub.active_overlaps = msg.active_overlaps;
           renderHeader();
           renderDevices();
+        } else if (msg.type === "transition" && msg.event && hub) {
+          if (typeof msg.total_people_count === "number") hub.total_people_count = msg.total_people_count;
+          if (typeof msg.overlap_dedup_count === "number") hub.overlap_dedup_count = msg.overlap_dedup_count;
+          if (Array.isArray(msg.active_overlaps)) hub.active_overlaps = msg.active_overlaps;
+          if (!Array.isArray(hub.recent_transitions)) hub.recent_transitions = [];
+          hub.recent_transitions.push(msg.event);
+          if (hub.recent_transitions.length > 25) hub.recent_transitions = hub.recent_transitions.slice(-25);
+          renderHeader();
         }
       } catch (_) {}
     };

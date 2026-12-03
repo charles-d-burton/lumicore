@@ -1,6 +1,6 @@
 # LumiCore
 
-**Extensible Aqara companion platform for Home Assistant — unlocks cloud-only capabilities like FP2 multi-person room counting, interactive 16×20 zone editing, HomeKit zone auto-correlation, and automatic doorway discovery while keeping your local HomeKit/Matter sensors completely untouched.**
+**Universal 2D mmWave presence intelligence platform for Home Assistant — brings filtered multi-person room counting, interactive 16×20 zone editing, automatic doorway & furniture discovery, and HomeKit/local zone correlation to Aqara FP2 AND any local 2D mmWave radar sensor (Everything Presence Lite, Apollo MTR-1, ESPHome HLK-LD2450, Screek 2A, or custom coordinate feeds).**
 
 ---
 
@@ -66,6 +66,12 @@ Using the same bounded 16×20 occupancy matrix (`DwellSeconds` + `VisitedBlocks`
 - **Seating & Rest Spots (Chairs, Desks, Couches, Beds):** Cells where someone dwells stationary for ≥ 25 seconds are clustered by footprint and dwell time into seating/rest spots. Click **`+ Zone`** on any detected spot in LumiCore Studio to pre-fill those exact cells in the Zone Editor.
 - **Solid Obstacles (Tables, Islands, Dressers):** Once ≥ 18 walkable floor cells are mapped, LumiCore runs a border flood-fill to separate empty space outside your walls from enclosed unvisited interior voids — highlighting tables, islands, and large furniture with a hatched overlay when you toggle **Furniture** in Studio.
 
+### 6. Live Door & Room Transition Events + Overlap Double-Count Suppression
+Trigger Home Assistant automations the instant someone crosses a doorway or moves between rooms:
+- **Single-Door Transitions (`event.<room>_door_transition` & `binary_sensor.<room>_in_door_transition`):** Fires `door_zone_entered`, `door_zone_exited`, `entered`, and `exited` with `direction` (`entering` / `leaving` / `canceled`) and `door_name` whenever someone steps into or through an Entrance/Exit or learned doorway zone.
+- **Cross-Room & Overlapping Doorway Transitions (`event.lumicore_room_transition` & `binary_sensor.lumicore_in_overlapping_transition`):** Fires `room_transition`, `overlap_started`, and `overlap_ended` with `from_room`, `to_room`, `from_door`, `to_door`, `handoff_ms`, and `overlap` — plus a `lumicore_transition` Home Assistant bus event for advanced automations.
+- **Overlap Double-Count Suppression (enabled by default):** When two adjacent sensors share an overlapping doorway (linked automatically via learned portals or by giving both Entrance/Exit zones the same name), LumiCore subtracts duplicate overlap counts from whole-home `Total People Count` and `Multiple People Detected` so walking through a shared doorway never spikes your house count from 1 to 2. Toggleable anytime in **Integration Options**.
+
 ---
 
 ## Getting Started in Home Assistant
@@ -82,13 +88,16 @@ For rock-solid "multiple people home" detection, add `binary_sensor.lumicore_mul
 
 ---
 
-## Supported Devices & Extending LumiCore
+## Supported Sensors & Extending LumiCore
 
-| Driver | Models | Capabilities | Learning |
+| Driver | Models / Sources | Cloud Required? | Capabilities & Learning |
 |---|---|---|---|
-| `fp2` | `PS-S02D`, `PS-S02E`, `PS-T02E` | Filtered `People Count`, `Multiple People`, `Cloud Status`, 16×20 Zone Studio, Sensitivity / Approach / AI controls, Zone Backups, HomeKit Zone Correlation | `doorways` (Birth/Death Heatmap & Cross-Room Portals) |
+| `local2d` | **Any 2D mmWave sensor** in HA exposing `target_N_x` / `target_N_y` (`mm`, `cm`, `m`, or `grid`): **Everything Presence Lite**, **Apollo MTR-1**, **ESPHome HLK-LD2450**, **Screek 2A**, or custom HTTP/WS (`POST /api/v1/devices/{did}/targets`) | **No (100% Local)** | Filtered `People Count`, `Multiple People`, local 16×20 virtual zones & backups, ignored pet zones, Auto-Door Discovery, Cross-Room Portals, Automatic Furniture & Obstacle Detection |
+| `fp2` | **Aqara Presence Sensor FP2** (`PS-S02D`, `PS-S02E`, `PS-T02E`) | Optional (only for FP2) | All of the above + Aqara Cloud settings (`Sensitivity`, `Approach Distance`, `AI Person Detection`, `AI Learning`), HomeKit ↔ Aqara Zone Auto-Correlation |
 
-Want to add support for another Aqara product (FP1E, U200, G4, P2, M3, etc.) or add a custom behavioral learner for a sensor? See [CONTRIBUTING.md](CONTRIBUTING.md) — drivers implement `devices.Driver` and optionally `devices.Learner` in pure Go with zero Python changes required.
+You can run **local 2D mmWave sensors only** (skip Aqara Cloud during setup), **Aqara FP2s only**, or **both side-by-side** — cross-room doorway portals and whole-home `Total People Count` work seamlessly across mixed sensor brands!
+
+Want to add support for another smart-home sensor or a custom behavioral learner? See [CONTRIBUTING.md](CONTRIBUTING.md) — drivers implement `devices.Driver` and optionally `devices.Learner` in pure Go with zero Python changes required.
 
 ---
 

@@ -15,6 +15,7 @@ import (
 	"github.com/charles-d-burton/lumicore/internal/aqara"
 	"github.com/charles-d-burton/lumicore/internal/devices"
 	"github.com/charles-d-burton/lumicore/internal/devices/fp2"
+	"github.com/charles-d-burton/lumicore/internal/devices/local2d"
 	"github.com/charles-d-burton/lumicore/internal/server"
 	"github.com/charles-d-burton/lumicore/internal/tracker"
 	"github.com/charles-d-burton/lumicore/internal/ws"
@@ -274,5 +275,318 @@ func TestServerDriversAuthCommandsAndWebSocket(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if !srv.Snapshot().Devices[did].Meta.Occupied {
 		t.Fatalf("expected WS occupancy update to mark device occupied")
+	}
+}
+
+func TestServerLocal2DOfflinePipeline(t *testing.T) {
+	// Zero Aqara session, unreachable Aqara URL -> proves 100% offline local 2D operation.
+	stateDir := t.TempDir()
+	store := aqara.NewSessionStore(filepath.Join(stateDir, "session.json"))
+	cloud := aqara.NewClient(store, aqara.WithBaseURL("http://127.0.0.1:1/"))
+
+	reg, err := devices.NewDefaultRegistry(fp2.New(), local2d.New())
+	if err != nil {
+		t.Fatalf("registry error: %v", err)
+	}
+	leases := tracker.NewLeaseManager(tracker.DefaultLeaseConfig(), nil)
+
+	fastCfg := tracker.FilterConfig{
+		MinSeparationBlocks: 2.5,
+		DwellIncrease:       10 * time.Millisecond,
+		DwellDecrease:       10 * time.Millisecond,
+		StaleTimeout:        10 * time.Second,
+	}
+	srv := server.New(cloud, reg, leases, fastCfg, nil, stateDir, "local-secret", nil)
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	authedReq := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req, _ := http.NewRequest(method, httpSrv.URL+path, &buf)
+		req.Header.Set("Authorization", "Bearer local-secret")
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request %s %s failed: %v", method, path, err)
+		}
+		return r
+	}
+
+	// 1. Register an Everything Presence Lite (LD2450) sensor with no Aqara login
+	resp := authedReq(http.MethodPost, "/api/v1/devices", map[string]any{
+		"devices": []map[string]any{
+			{
+				"did":    "local2d.office_ep_lite",
+				"driver": "local2d",
+				"model":  "EVERYTHING-PRESENCE-LITE",
+				"name":   "Office EP Lite",
+				"area":   "Office",
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register local2d device failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	did := "local2d.office_ep_lite"
+
+	// 2. Push 2 well-separated targets in millimeters over HTTP POST /api/v1/devices/{did}/targets
+	// Target 1: x=-1500mm (col=11), y=2000mm (row=4)
+	// Target 2: x=+1500mm (col=5), y=3500mm (row=7)
+	// Separation = sqrt(6^2 + 3^2) = 6.7 blocks = 3.35m -> 2 distinct people!
+	postTargets := map[string]any{
+		"unit": "mm",
+		"targets": []map[string]any{
+			{"id": 1, "x": -1500, "y": 2000},
+			{"id": 2, "x": 1500, "y": 3500},
+		},
+	}
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/targets", postTargets)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST targets #1 failed: %d", resp.StatusCode)
+	}
+	time.Sleep(25 * time.Millisecond)
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/targets", postTargets)
+	var trState tracker.RoomSnapshot
+	_ = json.NewDecoder(resp.Body).Decode(&trState)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST targets #2 failed: %d", resp.StatusCode)
+	}
+	if trState.CloudStatus != tracker.StatusLocal || !trState.Available {
+		t.Fatalf("expected local available state, got %+v", trState)
+	}
+	if trState.PeopleCount != 2 || !trState.MultiplePeople {
+		t.Fatalf("expected 2 people & MultiplePeople=true, got %+v", trState)
+	}
+
+	// Verify hub snapshot aggregates local2d sensor offline
+	snap := srv.Snapshot()
+	if snap.TotalPeopleCount != 2 || !snap.MultiplePeople || snap.Session.SignedIn {
+		t.Fatalf("unexpected offline hub snapshot: total=%d multi=%v signed_in=%v", snap.TotalPeopleCount, snap.MultiplePeople, snap.Session.SignedIn)
+	}
+
+	// 3. Push targets over WebSocket {"type":"targets", ...} with 1 target (should drop to 1 person)
+	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + "/api/v1/ws"
+	hdr := http.Header{"Authorization": []string{"Bearer local-secret"}}
+	conn, err := ws.Dial(context.Background(), wsURL, hdr, nil)
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ReadText(2 * time.Second); err != nil {
+		t.Fatalf("ws read initial snapshot failed: %v", err)
+	}
+	wsOne := `{"type":"targets","did":"` + did + `","unit":"m","targets":[{"id":1,"x":-1.0,"y":2.0}]}`
+	if err := conn.WriteText(wsOne); err != nil {
+		t.Fatalf("ws write targets #1 failed: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if err := conn.WriteText(wsOne); err != nil {
+		t.Fatalf("ws write targets #2 failed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	cur := srv.Snapshot().Devices[did].Tracking
+	if cur.PeopleCount != 1 || cur.MultiplePeople || cur.CloudStatus != tracker.StatusLocal {
+		t.Fatalf("expected 1 person after WS targets update, got %+v", cur)
+	}
+
+	// 4. Local 16x20 zone CRUD + backup + Learner endpoints work 100% offline
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/zones", map[string]any{
+		"is_new": true,
+		"zone": map[string]any{
+			"name":        "Desk",
+			"regionType":  0,
+			"colorId":     1,
+			"sensitivity": 2,
+			"blockList":   []int{45, 46, 61, 62},
+		},
+	})
+	var dsZone server.DeviceState
+	_ = json.NewDecoder(resp.Body).Decode(&dsZone)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(dsZone.Zones) != 1 || dsZone.Zones[0].Name != "Desk" {
+		t.Fatalf("local save zone failed: status=%d zones=%+v", resp.StatusCode, dsZone.Zones)
+	}
+
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/command", map[string]any{
+		"command": "backup_zones",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("local backup_zones failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/learning/apply", map[string]any{
+		"name":   "Office Door",
+		"blocks": []int{17, 18},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("local learning/apply failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = authedReq(http.MethodGet, "/api/v1/devices/"+did+"/learning", nil)
+	var rep devices.LearningReport
+	_ = json.NewDecoder(resp.Body).Decode(&rep)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || rep.Kind != "doorways" {
+		t.Fatalf("local GET /learning failed: status=%d rep=%+v", resp.StatusCode, rep)
+	}
+
+	resp = authedReq(http.MethodDelete, "/api/v1/devices/"+did+"/zones/1", nil)
+	var dsDel server.DeviceState
+	_ = json.NewDecoder(resp.Body).Decode(&dsDel)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(dsDel.Zones) != 1 || dsDel.Zones[0].RegionType != aqara.RegionEntrance {
+		t.Fatalf("local delete zone failed: status=%d zones=%+v", resp.StatusCode, dsDel.Zones)
+	}
+}
+
+func TestServerOverlapDoubleCountSuppressionAndTransitions(t *testing.T) {
+	stateDir := t.TempDir()
+	store := aqara.NewSessionStore(filepath.Join(stateDir, "session.json"))
+	cloud := aqara.NewClient(store, aqara.WithBaseURL("http://127.0.0.1:1/"))
+	reg, err := devices.NewDefaultRegistry(fp2.New(), local2d.New())
+	if err != nil {
+		t.Fatalf("registry error: %v", err)
+	}
+	leases := tracker.NewLeaseManager(tracker.DefaultLeaseConfig(), nil)
+	fastCfg := tracker.FilterConfig{
+		MinSeparationBlocks: 2.5,
+		DwellIncrease:       5 * time.Millisecond,
+		DwellDecrease:       5 * time.Millisecond,
+		StaleTimeout:        10 * time.Second,
+	}
+	srv := server.New(cloud, reg, leases, fastCfg, nil, stateDir, "ov-secret", nil)
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	authedReq := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req, _ := http.NewRequest(method, httpSrv.URL+path, &buf)
+		req.Header.Set("Authorization", "Bearer ov-secret")
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request %s %s failed: %v", method, path, err)
+		}
+		return r
+	}
+
+	officeDID := "local2d.office"
+	hallDID := "local2d.hallway"
+	resp := authedReq(http.MethodPost, "/api/v1/devices", map[string]any{
+		"devices": []map[string]any{
+			{"did": officeDID, "driver": "local2d", "model": "LD2450", "name": "Office"},
+			{"did": hallDID, "driver": "local2d", "model": "LD2450", "name": "Hallway"},
+		},
+	})
+	resp.Body.Close()
+
+	// Create matching Entrance/Exit doorway zones named "Hallway Door" on both sensors
+	officeBlock := aqara.BlockID(2, 2) // col=2.5, row=2.5
+	hallBlock := aqara.BlockID(2, 12)  // col=12.5, row=2.5
+	for did, blk := range map[string]int{officeDID: officeBlock, hallDID: hallBlock} {
+		r := authedReq(http.MethodPost, "/api/v1/devices/"+did+"/zones", map[string]any{
+			"is_new": true,
+			"zone": map[string]any{
+				"name":       "Hallway Door",
+				"regionType": aqara.RegionEntrance,
+				"colorId":    4,
+				"blockList":  []int{blk},
+			},
+		})
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("save entrance zone for %s failed: %d", did, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+
+	// Connect WebSocket client to confirm live transition broadcast
+	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + "/api/v1/ws"
+	conn, err := ws.Dial(context.Background(), wsURL, http.Header{"Authorization": []string{"Bearer ov-secret"}}, nil)
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.ReadText(2 * time.Second) // initial snapshot
+
+	// Push 1 target standing inside the shared doorway on BOTH sensors simultaneously
+	for pass := 0; pass < 2; pass++ {
+		if pass == 1 {
+			time.Sleep(15 * time.Millisecond)
+		}
+		r1 := authedReq(http.MethodPost, "/api/v1/devices/"+officeDID+"/targets", map[string]any{
+			"unit": "grid", "targets": []map[string]any{{"id": 1, "x": 2.5, "y": 2.5}},
+		})
+		r1.Body.Close()
+		r2 := authedReq(http.MethodPost, "/api/v1/devices/"+hallDID+"/targets", map[string]any{
+			"unit": "grid", "targets": []map[string]any{{"id": 2, "x": 12.5, "y": 2.5}},
+		})
+		r2.Body.Close()
+	}
+
+	// Both rooms see 1 person, but overlap double-count suppression keeps TotalPeopleCount == 1!
+	snap := srv.Snapshot()
+	if snap.Devices[officeDID].Tracking.PeopleCount != 1 || snap.Devices[hallDID].Tracking.PeopleCount != 1 {
+		t.Fatalf("expected 1 person per room, got office=%d hall=%d",
+			snap.Devices[officeDID].Tracking.PeopleCount, snap.Devices[hallDID].Tracking.PeopleCount)
+	}
+	if snap.TotalPeopleCount != 1 || snap.MultiplePeople || snap.OverlapDedupCount != 1 || len(snap.ActiveOverlaps) != 1 {
+		t.Fatalf("expected overlap dedup to keep TotalPeopleCount=1, MultiplePeople=false, dedup=1; got total=%d multi=%v dedup=%d overlaps=%+v",
+			snap.TotalPeopleCount, snap.MultiplePeople, snap.OverlapDedupCount, snap.ActiveOverlaps)
+	}
+	if !snap.Devices[officeDID].DoorPresence.InDoorZone || snap.Devices[officeDID].DoorPresence.ActiveDoor != "Hallway Door" {
+		t.Fatalf("expected office DoorPresence in Hallway Door, got %+v", snap.Devices[officeDID].DoorPresence)
+	}
+
+	// Verify GET /api/v1/transitions reports transitions & active overlap
+	resp = authedReq(http.MethodGet, "/api/v1/transitions", nil)
+	var trResp struct {
+		OverlapDedup      bool                      `json:"overlap_dedup"`
+		OverlapDedupCount int                       `json:"overlap_dedup_count"`
+		ActiveOverlaps    []tracker.ActiveOverlap   `json:"active_overlaps"`
+		RecentTransitions []tracker.TransitionEvent `json:"recent_transitions"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&trResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !trResp.OverlapDedup || trResp.OverlapDedupCount != 1 || len(trResp.RecentTransitions) == 0 {
+		t.Fatalf("unexpected /api/v1/transitions response: %+v", trResp)
+	}
+
+	// Verify WS streamed at least one "transition" message
+	sawTransitionWS := false
+	for i := 0; i < 8; i++ {
+		msg, err := conn.ReadText(300 * time.Millisecond)
+		if err != nil {
+			break
+		}
+		if strings.Contains(msg, `"type":"transition"`) {
+			sawTransitionWS = true
+			break
+		}
+	}
+	if !sawTransitionWS {
+		t.Fatalf("expected live WS transition message")
+	}
+
+	// Disabling overlap_dedup via /api/v1/config restores raw sum (2)
+	resp = authedReq(http.MethodPost, "/api/v1/config", map[string]any{"overlap_dedup": false})
+	var hubOff server.HubSnapshot
+	_ = json.NewDecoder(resp.Body).Decode(&hubOff)
+	resp.Body.Close()
+	if hubOff.OverlapDedup || hubOff.TotalPeopleCount != 2 || hubOff.OverlapDedupCount != 0 {
+		t.Fatalf("expected TotalPeopleCount=2 when overlap_dedup=false, got %+v", hubOff)
 	}
 }

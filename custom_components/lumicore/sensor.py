@@ -71,8 +71,13 @@ class LumiCoreTotalPeopleSensor(LumiCoreHubEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self.coordinator.connected and bool(
-            self.coordinator.hub.get("session", {}).get("signed_in", False)
+        if not self.coordinator.connected:
+            return False
+        if self.coordinator.hub.get("session", {}).get("signed_in", False):
+            return True
+        return any(
+            bool(dev.get("tracking", {}).get("available", False))
+            for dev in self.coordinator.hub.get("devices", {}).values()
         )
 
     @property
@@ -91,6 +96,9 @@ class LumiCoreTotalPeopleSensor(LumiCoreHubEntity, SensorEntity):
                 )
         return {
             "rooms": rooms,
+            "overlap_dedup": bool(self.coordinator.hub.get("overlap_dedup", True)),
+            "overlap_dedup_count": int(self.coordinator.hub.get("overlap_dedup_count", 0)),
+            "active_overlaps": self.coordinator.hub.get("active_overlaps") or [],
             "signed_in": bool(
                 self.coordinator.hub.get("session", {}).get("signed_in", False)
             ),

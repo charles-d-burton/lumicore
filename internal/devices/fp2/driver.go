@@ -106,6 +106,14 @@ func (d *Driver) Info() devices.DriverInfo {
 				RequiresCloud: true,
 			},
 			{
+				Key:           "in_door_zone",
+				Platform:      "binary_sensor",
+				Name:          "In Door Transition",
+				DeviceClass:   "motion",
+				Icon:          "mdi:door-open",
+				RequiresCloud: true,
+			},
+			{
 				Key:            "sensitivity",
 				Platform:       "select",
 				Name:           "Sensitivity",

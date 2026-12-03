@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -48,6 +49,7 @@ type DeviceState struct {
 	ZoneLinks     []tracker.ZoneLink        `json:"zone_links,omitempty"`
 	IgnoredZones  []string                  `json:"ignored_zones,omitempty"`
 	Doors         tracker.DoorReport        `json:"doors,omitempty"`
+	DoorPresence  tracker.DoorZonePresence  `json:"door_presence,omitempty"`
 	Layout        tracker.LayoutReport      `json:"layout,omitempty"`
 	Learning      *devices.LearningReport   `json:"learning,omitempty"`
 	Backups       []string                  `json:"backups,omitempty"`
@@ -55,12 +57,16 @@ type DeviceState struct {
 
 // HubSnapshot is the complete state payload returned by GET /api/v1/devices and WS init.
 type HubSnapshot struct {
-	Session          aqara.SessionStatus    `json:"session"`
-	OccupancyGated   bool                   `json:"occupancy_gated"`
-	TotalPeopleCount int                    `json:"total_people_count"`
-	MultiplePeople   bool                   `json:"multiple_people"`
-	Drivers          []devices.DriverInfo   `json:"drivers"`
-	Devices          map[string]DeviceState `json:"devices"`
+	Session           aqara.SessionStatus       `json:"session"`
+	OccupancyGated    bool                      `json:"occupancy_gated"`
+	OverlapDedup      bool                      `json:"overlap_dedup"`
+	OverlapDedupCount int                       `json:"overlap_dedup_count"`
+	ActiveOverlaps    []tracker.ActiveOverlap   `json:"active_overlaps,omitempty"`
+	RecentTransitions []tracker.TransitionEvent `json:"recent_transitions,omitempty"`
+	TotalPeopleCount  int                       `json:"total_people_count"`
+	MultiplePeople    bool                      `json:"multiple_people"`
+	Drivers           []devices.DriverInfo      `json:"drivers"`
+	Devices           map[string]DeviceState    `json:"devices"`
 }
 
 // Server exposes LumiCore's HTTP REST + WebSocket API for Home Assistant and optional MQTT Discovery.
@@ -128,6 +134,7 @@ func New(
 	}
 	allOpts := append([]tracker.LiveOption{tracker.WithDoorLearner(doorLearner)}, liveOpts...)
 	s.live = tracker.NewLiveTracker(cloud, leases, filterCfg, s.onTrackEvent, log, allOpts...)
+	doorLearner.SetTransitionCallback(s.onTransitionEvent)
 	return s
 }
 
@@ -210,7 +217,7 @@ func (s *Server) Stop() {
 	}
 }
 
-// RegisterDevice binds a discovered Aqara device to its matching Driver from the Registry and persists it.
+// RegisterDevice binds a discovered Aqara or local 2D mmWave device to its matching Driver.
 func (s *Server) RegisterDevice(serial, model, driverName, name, area string, occupied bool) (DeviceMeta, error) {
 	meta, err := s.registerDeviceInternal(serial, model, driverName, name, area, occupied)
 	if err != nil {
@@ -220,19 +227,47 @@ func (s *Server) RegisterDevice(serial, model, driverName, name, area string, oc
 	return meta, nil
 }
 
+type localZoneStore interface {
+	AttachStateDir(dir string)
+	LoadZones(did string) ([]aqara.Zone, error)
+	SaveZone(did string, z aqara.Zone, isNew bool) ([]aqara.Zone, error)
+	DeleteZone(did string, rangeID int) ([]aqara.Zone, error)
+}
+
 func (s *Server) registerDeviceInternal(serial, model, driverName, name, area string, occupied bool) (DeviceMeta, error) {
-	did, err := aqara.DIDFromSerial(serial)
-	if err != nil {
-		return DeviceMeta{}, err
-	}
 	drv, ok := s.registry.Resolve(model, driverName, "fp2")
 	if !ok {
 		return DeviceMeta{}, fmt.Errorf("no LumiCore driver registered for model %q / driver %q", model, driverName)
 	}
 	drvInfo := drv.Info()
-	cleanSerial := strings.ToUpper(strings.TrimSpace(serial))
+	isLocal2D := drvInfo.Name == "local2d"
+
+	var did, cleanSerial string
+	if isLocal2D {
+		raw := strings.TrimSpace(serial)
+		if raw == "" {
+			return DeviceMeta{}, fmt.Errorf("local2d device identifier/serial is required")
+		}
+		cleanSerial = raw
+		if strings.HasPrefix(raw, "local2d.") {
+			did = raw
+		} else {
+			did = "local2d." + strings.ToLower(strings.NewReplacer(" ", "_", ":", "_", "/", "_").Replace(raw))
+		}
+	} else {
+		var err error
+		did, err = aqara.DIDFromSerial(serial)
+		if err != nil {
+			return DeviceMeta{}, err
+		}
+		cleanSerial = strings.ToUpper(strings.TrimSpace(serial))
+	}
 	if name == "" {
-		name = drvInfo.DisplayName + " " + cleanSerial[len(cleanSerial)-4:]
+		suffix := cleanSerial
+		if len(suffix) > 4 {
+			suffix = suffix[len(suffix)-4:]
+		}
+		name = drvInfo.DisplayName + " " + suffix
 	}
 	meta := &DeviceMeta{
 		Serial:   cleanSerial,
@@ -252,12 +287,26 @@ func (s *Server) registerDeviceInternal(serial, model, driverName, name, area st
 	}
 	s.mu.Unlock()
 
+	if binder, ok := drv.(interface{ AttachDoorLearner(*tracker.DoorLearner) }); ok {
+		binder.AttachDoorLearner(s.doors)
+	}
+	if lzs, ok := drv.(localZoneStore); ok {
+		lzs.AttachStateDir(s.stateDir)
+		if zs, err := lzs.LoadZones(did); err == nil && len(zs) > 0 {
+			s.mu.Lock()
+			s.zones[did] = zs
+			s.mu.Unlock()
+			s.live.SetZones(did, zs)
+		}
+	}
+
 	if drvInfo.SupportsLiveTrack {
 		s.doors.SetRoomName(did, name)
-		if binder, ok := drv.(interface{ AttachDoorLearner(*tracker.DoorLearner) }); ok {
-			binder.AttachDoorLearner(s.doors)
+		if isLocal2D {
+			s.live.EnsureLocalDevice(did)
+		} else {
+			s.live.EnsureDevice(did)
 		}
-		s.live.EnsureDevice(did)
 		if ignored := s.correlator.IgnoredZones(did); len(ignored) > 0 {
 			s.live.SetIgnoredZones(did, ignored)
 		}
@@ -310,26 +359,46 @@ func (s *Server) Snapshot() HubSnapshot {
 	s.mu.RUnlock()
 	sort.Strings(dids)
 
+	now := time.Now()
 	devs := make(map[string]DeviceState, len(dids))
-	total := 0
+	roomPeople := make(map[string]int, len(dids))
+	rawTotal := 0
+	maxRoom := 0
 	anyMulti := false
 	for _, did := range dids {
 		ds := s.deviceState(did)
 		devs[did] = ds
 		if ds.Tracking.Available {
-			total += ds.Tracking.PeopleCount
+			roomPeople[did] = ds.Tracking.PeopleCount
+			rawTotal += ds.Tracking.PeopleCount
+			if ds.Tracking.PeopleCount > maxRoom {
+				maxRoom = ds.Tracking.PeopleCount
+			}
 			if ds.Tracking.MultiplePeople {
 				anyMulti = true
 			}
 		}
 	}
+	overlaps := s.doors.ActiveOverlaps(now)
+	dedup := s.doors.OverlapDedupCount(now, roomPeople)
+	total := rawTotal - dedup
+	if total < maxRoom {
+		total = maxRoom
+	}
+	if total < 0 {
+		total = 0
+	}
 	return HubSnapshot{
-		Session:          s.cloud.Status(),
-		OccupancyGated:   s.leases.IsOccupancyGated(),
-		TotalPeopleCount: total,
-		MultiplePeople:   anyMulti || total >= 2,
-		Drivers:          s.registry.AllInfo(),
-		Devices:          devs,
+		Session:           s.cloud.Status(),
+		OccupancyGated:    s.leases.IsOccupancyGated(),
+		OverlapDedup:      s.doors.OverlapDedupEnabled(),
+		OverlapDedupCount: rawTotal - total,
+		ActiveOverlaps:    overlaps,
+		RecentTransitions: s.doors.RecentTransitions(20),
+		TotalPeopleCount:  total,
+		MultiplePeople:    anyMulti || total >= 2,
+		Drivers:           s.registry.AllInfo(),
+		Devices:           devs,
 	}
 }
 
@@ -391,7 +460,32 @@ func (s *Server) deviceState(did string) DeviceState {
 	}
 	zoneLinks := s.correlator.Resolve(did, zones)
 	ignored := s.correlator.IgnoredZones(did)
+	dp := s.doors.DoorPresence(did, time.Now())
+	vals["in_door_zone"] = dp.InDoorZone
+	doorAttrs := map[string]any{
+		"in_door_zone": dp.InDoorZone,
+	}
+	if dp.ActiveDoor != "" {
+		doorAttrs["active_door"] = dp.ActiveDoor
+	}
+	if dp.Direction != "" {
+		doorAttrs["direction"] = dp.Direction
+	}
+	if dp.LastTransition != nil {
+		doorAttrs["last_transition"] = dp.LastTransition
+	}
+	attrs["in_door_zone"] = doorAttrs
 	if pc, ok := attrs["people_count"]; ok {
+		pc["in_door_zone"] = dp.InDoorZone
+		if dp.ActiveDoor != "" {
+			pc["active_door"] = dp.ActiveDoor
+		}
+		if dp.Direction != "" {
+			pc["door_direction"] = dp.Direction
+		}
+		if dp.LastTransition != nil {
+			pc["last_transition"] = dp.LastTransition
+		}
 		if len(ignored) > 0 {
 			pc["ignored_zones"] = ignored
 		}
@@ -418,6 +512,7 @@ func (s *Server) deviceState(did string) DeviceState {
 		ZoneLinks:     zoneLinks,
 		IgnoredZones:  ignored,
 		Doors:         s.doors.Snapshot(did),
+		DoorPresence:  dp,
 		Layout:        s.doors.LayoutSnapshot(did),
 		Learning:      learning,
 		Backups:       backups,
@@ -450,11 +545,25 @@ func (s *Server) onTrackEvent(snap tracker.RoomSnapshot) {
 	hub := s.Snapshot()
 	ds := s.deviceState(snap.DID)
 	s.broadcast(map[string]any{
-		"type":               "device_updated",
-		"did":                snap.DID,
-		"device":             ds,
-		"total_people_count": hub.TotalPeopleCount,
-		"multiple_people":    hub.MultiplePeople,
+		"type":                "device_updated",
+		"did":                 snap.DID,
+		"device":              ds,
+		"total_people_count":  hub.TotalPeopleCount,
+		"multiple_people":     hub.MultiplePeople,
+		"overlap_dedup_count": hub.OverlapDedupCount,
+		"active_overlaps":     hub.ActiveOverlaps,
+	})
+}
+
+func (s *Server) onTransitionEvent(ev tracker.TransitionEvent) {
+	hub := s.Snapshot()
+	s.broadcast(map[string]any{
+		"type":                "transition",
+		"event":               ev,
+		"total_people_count":  hub.TotalPeopleCount,
+		"multiple_people":     hub.MultiplePeople,
+		"overlap_dedup_count": hub.OverlapDedupCount,
+		"active_overlaps":     hub.ActiveOverlaps,
 	})
 }
 
@@ -496,6 +605,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/devices", s.handleListDevices)
 	mux.HandleFunc("POST /api/v1/devices", s.handleRegisterDevices)
 	mux.HandleFunc("POST /api/v1/devices/{did}/occupancy", s.handleSetOccupancy)
+	mux.HandleFunc("POST /api/v1/devices/{did}/targets", s.handleIngestTargets)
 	mux.HandleFunc("POST /api/v1/devices/{did}/lease", s.handleViewerLease)
 	mux.HandleFunc("POST /api/v1/devices/{did}/refresh", s.handleRefreshDevice)
 	mux.HandleFunc("POST /api/v1/devices/{did}/command", s.handleDeviceCommand)
@@ -509,6 +619,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/devices/{did}/learning/reset", s.handleResetLearning)
 	mux.HandleFunc("POST /api/v1/devices/{did}/doors/apply", s.handleApplyDoors)
 	mux.HandleFunc("POST /api/v1/devices/{did}/doors/reset", s.handleResetDoors)
+	mux.HandleFunc("GET /api/v1/transitions", s.handleListTransitions)
 	mux.HandleFunc("POST /api/v1/config", s.handleUpdateConfig)
 	mux.HandleFunc("GET /api/v1/ws", s.handleWS)
 
@@ -608,6 +719,7 @@ func (s *Server) handleRegisterDevices(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Devices []struct {
 			Serial        string                `json:"serial"`
+			DID           string                `json:"did"`
 			Model         string                `json:"model"`
 			Driver        string                `json:"driver"`
 			Name          string                `json:"name"`
@@ -622,7 +734,11 @@ func (s *Server) handleRegisterDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	registered := make([]DeviceMeta, 0, len(req.Devices))
 	for _, d := range req.Devices {
-		meta, err := s.RegisterDevice(d.Serial, d.Model, d.Driver, d.Name, d.Area, d.Occupied)
+		id := strings.TrimSpace(d.Serial)
+		if id == "" {
+			id = strings.TrimSpace(d.DID)
+		}
+		meta, err := s.RegisterDevice(id, d.Model, d.Driver, d.Name, d.Area, d.Occupied)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -667,6 +783,63 @@ func (s *Server) handleSetOccupancy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.applyOccupancyUpdate(did, req.Occupied, req.EntityID, req.EntityOccupied)
+	writeJSON(w, http.StatusOK, s.live.Snapshot(did))
+}
+
+type targetInput struct {
+	ID   int     `json:"id"`
+	X    float64 `json:"x"`
+	Y    float64 `json:"y"`
+	Unit string  `json:"unit"` // "mm" (default, LD2450/EPL), "cm", "m", or "grid"
+}
+
+func normalizeTargetInputs(in []targetInput, defaultUnit string) []aqara.RawTarget {
+	out := make([]aqara.RawTarget, 0, len(in))
+	for i, t := range in {
+		id := t.ID
+		if id <= 0 {
+			id = i + 1
+		}
+		unit := strings.TrimSpace(t.Unit)
+		if unit == "" {
+			unit = strings.TrimSpace(defaultUnit)
+		}
+		var col, row float64
+		switch strings.ToLower(unit) {
+		case "grid":
+			col, row = t.X, t.Y
+		case "m", "meter", "meters":
+			col = aqara.GridHalfWidth - t.X/0.5
+			row = t.Y / 0.5
+		case "cm":
+			col, row = aqara.ToGrid(t.X, t.Y)
+		default: // "mm" (ESPHome LD2450, Everything Presence Lite, Apollo MTR-1)
+			col = aqara.GridHalfWidth - t.X/500.0
+			row = t.Y / 500.0
+		}
+		out = append(out, aqara.RawTarget{
+			ID:         id,
+			TargetType: aqara.TargetPerson,
+			X:          t.X,
+			Y:          t.Y,
+			Col:        math.Round(col*100) / 100,
+			Row:        math.Round(row*100) / 100,
+		})
+	}
+	return out
+}
+
+func (s *Server) handleIngestTargets(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	var req struct {
+		Unit    string        `json:"unit"`
+		Targets []targetInput `json:"targets"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	s.live.IngestLocalFrame(did, normalizeTargetInputs(req.Targets, req.Unit))
 	writeJSON(w, http.StatusOK, s.live.Snapshot(did))
 }
 
@@ -755,6 +928,15 @@ func (s *Server) backupDirFor(did string) string {
 }
 
 func (s *Server) autoBackupZones(ctx context.Context, did, reason string) {
+	s.mu.RLock()
+	drv := s.drivers[did]
+	s.mu.RUnlock()
+	if lzs, ok := drv.(localZoneStore); ok {
+		if zs, err := lzs.LoadZones(did); err == nil && len(zs) > 0 {
+			_, _ = aqara.WriteBackup(s.backupDirFor(did), zs, time.Now(), reason)
+		}
+		return
+	}
 	zones, err := s.cloud.ListZones(ctx, did)
 	if err != nil || len(zones) == 0 {
 		return
@@ -778,7 +960,15 @@ func (s *Server) handleSaveZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.autoBackupZones(r.Context(), did, "pre_zone_save")
-	if err := s.cloud.SetZone(r.Context(), did, req.Zone, req.IsNew); err != nil {
+	s.mu.RLock()
+	drv := s.drivers[did]
+	s.mu.RUnlock()
+	if lzs, ok := drv.(localZoneStore); ok {
+		if _, err := lzs.SaveZone(did, req.Zone, req.IsNew); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	} else if err := s.cloud.SetZone(r.Context(), did, req.Zone, req.IsNew); err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, aqara.ErrAuth) {
 			status = http.StatusUnauthorized
@@ -814,7 +1004,15 @@ func (s *Server) handleDeleteZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.autoBackupZones(r.Context(), did, "pre_zone_delete")
-	if err := s.cloud.DeleteZones(r.Context(), did, []int{rangeID}); err != nil {
+	s.mu.RLock()
+	drv := s.drivers[did]
+	s.mu.RUnlock()
+	if lzs, ok := drv.(localZoneStore); ok {
+		if _, err := lzs.DeleteZone(did, rangeID); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	} else if err := s.cloud.DeleteZones(r.Context(), did, []int{rangeID}); err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, aqara.ErrAuth) {
 			status = http.StatusUnauthorized
@@ -832,7 +1030,16 @@ func (s *Server) handleDeleteZone(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleBackupZones(w http.ResponseWriter, r *http.Request) {
 	did := r.PathValue("did")
-	zones, err := s.cloud.ListZones(r.Context(), did)
+	s.mu.RLock()
+	drv := s.drivers[did]
+	s.mu.RUnlock()
+	var zones []aqara.Zone
+	var err error
+	if lzs, ok := drv.(localZoneStore); ok {
+		zones, err = lzs.LoadZones(did)
+	} else {
+		zones, err = s.cloud.ListZones(r.Context(), did)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -964,9 +1171,20 @@ func (s *Server) handleResetDoors(w http.ResponseWriter, r *http.Request) {
 	s.handleResetLearning(w, r)
 }
 
+func (s *Server) handleListTransitions(w http.ResponseWriter, _ *http.Request) {
+	hub := s.Snapshot()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"overlap_dedup":       hub.OverlapDedup,
+		"overlap_dedup_count": hub.OverlapDedupCount,
+		"active_overlaps":     hub.ActiveOverlaps,
+		"recent_transitions":  hub.RecentTransitions,
+	})
+}
+
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		OccupancyGated      *bool    `json:"occupancy_gated"`
+		OverlapDedup        *bool    `json:"overlap_dedup"`
 		MinSeparationBlocks *float64 `json:"min_separation_blocks"`
 		DwellIncreaseSec    *int     `json:"dwell_increase_sec"`
 		DwellDecreaseSec    *int     `json:"dwell_decrease_sec"`
@@ -978,6 +1196,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.OccupancyGated != nil {
 		s.leases.SetOccupancyGated(*req.OccupancyGated)
+	}
+	if req.OverlapDedup != nil {
+		s.doors.SetOverlapDedup(*req.OverlapDedup)
 	}
 	var fc tracker.FilterConfig
 	if req.MinSeparationBlocks != nil {
@@ -1021,14 +1242,21 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		var cmd struct {
-			Type           string `json:"type"`
-			DID            string `json:"did"`
-			Occupied       bool   `json:"occupied"`
-			EntityID       string `json:"entity_id"`
-			EntityOccupied *bool  `json:"entity_occupied"`
+			Type           string        `json:"type"`
+			DID            string        `json:"did"`
+			Occupied       bool          `json:"occupied"`
+			EntityID       string        `json:"entity_id"`
+			EntityOccupied *bool         `json:"entity_occupied"`
+			Unit           string        `json:"unit"`
+			Targets        []targetInput `json:"targets"`
 		}
-		if json.Unmarshal([]byte(msg), &cmd) == nil && cmd.Type == "occupancy" && cmd.DID != "" {
-			s.applyOccupancyUpdate(cmd.DID, cmd.Occupied, cmd.EntityID, cmd.EntityOccupied)
+		if json.Unmarshal([]byte(msg), &cmd) == nil && cmd.DID != "" {
+			switch cmd.Type {
+			case "occupancy":
+				s.applyOccupancyUpdate(cmd.DID, cmd.Occupied, cmd.EntityID, cmd.EntityOccupied)
+			case "targets":
+				s.live.IngestLocalFrame(cmd.DID, normalizeTargetInputs(cmd.Targets, cmd.Unit))
+			}
 		}
 	}
 }

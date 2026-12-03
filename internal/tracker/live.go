@@ -20,6 +20,7 @@ const (
 	StatusIdle        = "idle"
 	StatusWatching    = "watching"
 	StatusLive        = "live"
+	StatusLocal       = "local"
 	StatusNoSession   = "no_session"
 	StatusCloudError  = "cloud_error"
 	StatusCircuitOpen = "circuit_open"
@@ -50,6 +51,7 @@ type LiveTracker struct {
 	statuses    map[string]string
 	streaming   map[string]bool
 	reachable   map[string]bool
+	localOnly   map[string]bool
 	lastEmitAt  map[string]time.Time
 	lastEmitPos map[string][]Cluster
 	wakeCh      chan struct{}
@@ -97,6 +99,7 @@ func NewLiveTracker(cloud *aqara.Client, leases *LeaseManager, filterCfg FilterC
 		statuses:    make(map[string]string),
 		streaming:   make(map[string]bool),
 		reachable:   make(map[string]bool),
+		localOnly:   make(map[string]bool),
 		lastEmitAt:  make(map[string]time.Time),
 		lastEmitPos: make(map[string][]Cluster),
 		wakeCh:      make(chan struct{}, 1),
@@ -121,7 +124,61 @@ func (t *LiveTracker) EnsureDevice(did string) {
 		t.statuses[did] = StatusIdle
 		t.reachable[did] = true
 	}
-	t.leases.RegisterDevice(did)
+	if !t.localOnly[did] {
+		t.leases.RegisterDevice(did)
+	}
+}
+
+// EnsureLocalDevice registers a local-only 2D mmWave sensor (LD2450, Everything Presence Lite,
+// Apollo MTR-1, etc.) that pushes coordinates locally without touching Aqara Cloud.
+func (t *LiveTracker) EnsureLocalDevice(did string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.localOnly[did] = true
+	if _, ok := t.filters[did]; !ok {
+		t.filters[did] = NewPersonFilter(t.filterCfg)
+	}
+	t.statuses[did] = StatusLocal
+	t.streaming[did] = true
+	t.reachable[did] = true
+}
+
+// IngestLocalFrame ingests a real-time 2D radar frame from a local sensor (ESPHome/LD2450/HTTP/WS)
+// directly into the same split-dot filter, door learner, and furniture engine without cloud calls.
+func (t *LiveTracker) IngestLocalFrame(did string, targets []aqara.RawTarget) {
+	t.EnsureLocalDevice(did)
+	t.mu.Lock()
+	f := t.filters[did]
+	t.statuses[did] = StatusLocal
+	t.streaming[did] = true
+	t.reachable[did] = true
+	t.mu.Unlock()
+	if f == nil {
+		return
+	}
+	now := t.clock()
+	fastExit := false
+	if t.doors != nil {
+		valid := f.FilterValidTargets(targets)
+		fastExit = t.doors.ObserveFrame(did, now, valid, f.EntranceBlocks())
+	}
+	changed := f.IngestWithDoor(now, targets, fastExit)
+	curClusters := f.Snapshot(did, StatusLocal, true, true).Clusters
+	smoothEmit := false
+	if !changed {
+		t.mu.Lock()
+		if now.Sub(t.lastEmitAt[did]) >= 200*time.Millisecond && clustersMoved(t.lastEmitPos[did], curClusters, 0.15) {
+			smoothEmit = true
+		}
+		t.mu.Unlock()
+	}
+	if changed || smoothEmit {
+		t.mu.Lock()
+		t.lastEmitAt[did] = now
+		t.lastEmitPos[did] = curClusters
+		t.mu.Unlock()
+		t.emitSnapshot(did)
+	}
 }
 
 func (t *LiveTracker) SetZones(did string, zones []aqara.Zone) {
@@ -133,6 +190,7 @@ func (t *LiveTracker) SetZones(did string, zones []aqara.Zone) {
 	if t.doors != nil {
 		zm := aqara.BuildZoneMap(zones)
 		t.doors.SetEdgeBlocks(did, zm.EdgeBlocks)
+		t.doors.SetEntranceZones(did, zones)
 	}
 }
 
@@ -164,6 +222,24 @@ func (t *LiveTracker) UpdateFilterConfig(cfg FilterConfig) {
 }
 
 func (t *LiveTracker) SetOccupied(did string, occupied bool) {
+	t.mu.Lock()
+	isLocal := t.localOnly[did]
+	t.mu.Unlock()
+	if isLocal {
+		if !occupied {
+			t.mu.Lock()
+			f := t.filters[did]
+			t.mu.Unlock()
+			if t.doors != nil && f != nil {
+				t.doors.FlushDevice(did, t.clock(), f.EntranceBlocks())
+			}
+			if f != nil {
+				f.Reset()
+			}
+			t.emitSnapshot(did)
+		}
+		return
+	}
 	t.EnsureDevice(did)
 	t.leases.SetOccupied(did, occupied)
 	if !occupied {
@@ -538,6 +614,9 @@ func clustersMoved(prev, cur []Cluster, minDelta float64) bool {
 
 func (t *LiveTracker) tickAllFilters() {
 	now := t.clock()
+	if t.doors != nil {
+		t.doors.Tick(now)
+	}
 	t.mu.Lock()
 	dids := make([]string, 0, len(t.filters))
 	for d := range t.filters {
@@ -559,7 +638,7 @@ func (t *LiveTracker) markIdleDevices() {
 	t.mu.Lock()
 	var changed []string
 	for did, st := range t.statuses {
-		if st == StatusRefused {
+		if st == StatusRefused || t.localOnly[did] {
 			continue
 		}
 		want, avail := StatusIdle, true

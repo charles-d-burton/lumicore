@@ -6,7 +6,7 @@ import hashlib
 
 DOMAIN = "lumicore"
 
-PLATFORMS = ["sensor", "binary_sensor", "select", "switch", "button"]
+PLATFORMS = ["sensor", "binary_sensor", "event", "select", "switch", "button"]
 
 # Fallback models if the daemon isn't reachable during initial scan; normally
 # populated dynamically from GET /api/v1/drivers so new Go drivers work with zero Python edits.
@@ -28,11 +28,14 @@ CONF_PASSWORD = "password"
 CONF_COUNTRY = "country"
 
 OPT_OCCUPANCY_GATED = "occupancy_gated"
+OPT_OVERLAP_DEDUP = "overlap_dedup"
 OPT_MIN_SEPARATION = "min_separation_blocks"
 OPT_DWELL_INCREASE = "dwell_increase_sec"
 OPT_DWELL_DECREASE = "dwell_decrease_sec"
 OPT_STALE_TIMEOUT = "stale_timeout_sec"
 OPT_AUTO_SYNC_ZONE_NAMES = "auto_sync_zone_names"
+
+EVENT_TRANSITION = "lumicore_transition"
 
 DEFAULT_DAEMON_URL = f"http://{ADDON_SLUG.replace('_', '-')}:{ADDON_PORT}"
 DEFAULT_COUNTRY = "US"

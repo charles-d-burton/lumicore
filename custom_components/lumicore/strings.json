@@ -20,12 +20,13 @@
         }
       },
       "aqara_login": {
-        "title": "Sign in to Aqara Cloud",
-        "description": "Authenticate once with your Aqara account. Your password is sent directly to Aqara Cloud via LumiCore and is never saved in Home Assistant.",
+        "title": "Sign in to Aqara Cloud (Optional)",
+        "description": "Sign in if you have Aqara FP2 sensors (your password is sent directly to Aqara Cloud via LumiCore and never saved in Home Assistant). If you only use local 2D mmWave sensors (LD2450, Everything Presence Lite, Apollo MTR-1), check Skip below.",
         "data": {
           "account": "Aqara Email or Phone",
           "password": "Password",
-          "country": "Region / Country Code"
+          "country": "Region / Country Code",
+          "skip_aqara": "Skip Aqara Cloud (Local 2D mmWave sensors only)"
         }
       }
     },
@@ -52,6 +53,7 @@
         "description": "Tune occupancy-gated cloud streaming and spatial/temporal multi-person filtering.",
         "data": {
           "occupancy_gated": "Occupancy-gated cloud streaming (recommended)",
+          "overlap_dedup": "Suppress double-counting in overlapping doorways (recommended)",
           "min_separation_blocks": "Minimum person separation (FP2 grid blocks, 1 block = 0.5m)",
           "dwell_increase_sec": "Dwell time before increasing people count (seconds)",
           "dwell_decrease_sec": "Dwell time before decreasing people count (seconds)",

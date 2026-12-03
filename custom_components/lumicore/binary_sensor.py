@@ -26,7 +26,12 @@ async def async_setup_entry(
     coordinator: LumiCoreCoordinator = hass.data[DOMAIN][entry.entry_id]
     known: set[tuple[str, str]] = set()
 
-    async_add_entities([LumiCoreMultiplePeopleBinarySensor(coordinator)])
+    async_add_entities(
+        [
+            LumiCoreMultiplePeopleBinarySensor(coordinator),
+            LumiCoreOverlapTransitionBinarySensor(coordinator),
+        ]
+    )
 
     @callback
     def _sync_devices() -> None:
@@ -64,13 +69,48 @@ class LumiCoreMultiplePeopleBinarySensor(LumiCoreHubEntity, BinarySensorEntity):
 
     @property
     def available(self) -> bool:
-        return self.coordinator.connected and bool(
-            self.coordinator.hub.get("session", {}).get("signed_in", False)
+        if not self.coordinator.connected:
+            return False
+        if self.coordinator.hub.get("session", {}).get("signed_in", False):
+            return True
+        return any(
+            bool(dev.get("tracking", {}).get("available", False))
+            for dev in self.coordinator.hub.get("devices", {}).values()
         )
 
     @property
     def is_on(self) -> bool:
         return bool(self.coordinator.hub.get("multiple_people", False))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "total_people_count": int(self.coordinator.hub.get("total_people_count", 0)),
+            "overlap_dedup_count": int(self.coordinator.hub.get("overlap_dedup_count", 0)),
+            "active_overlaps": self.coordinator.hub.get("active_overlaps") or [],
+        }
+
+
+class LumiCoreOverlapTransitionBinarySensor(LumiCoreHubEntity, BinarySensorEntity):
+    """True while someone is simultaneously inside overlapping transition zones of two rooms."""
+
+    _attr_device_class = BinarySensorDeviceClass.MOTION
+    _attr_icon = "mdi:transit-connection-variant"
+
+    def __init__(self, coordinator: LumiCoreCoordinator) -> None:
+        super().__init__(coordinator, "overlap_transition", "In Overlapping Transition")
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self.coordinator.hub.get("active_overlaps"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "active_overlaps": self.coordinator.hub.get("active_overlaps") or [],
+            "overlap_dedup": bool(self.coordinator.hub.get("overlap_dedup", True)),
+            "overlap_dedup_count": int(self.coordinator.hub.get("overlap_dedup_count", 0)),
+        }
 
 
 class LumiCoreDriverBinarySensor(LumiCoreDeviceEntity, BinarySensorEntity):

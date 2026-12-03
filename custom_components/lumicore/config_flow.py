@@ -42,6 +42,7 @@ from .const import (
     OPT_DWELL_INCREASE,
     OPT_MIN_SEPARATION,
     OPT_OCCUPANCY_GATED,
+    OPT_OVERLAP_DEDUP,
     OPT_STALE_TIMEOUT,
 )
 from .supervisor import (
@@ -243,54 +244,60 @@ class LumiCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_aqara_login(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Sign into Aqara Cloud via LumiCore (credentials are NOT stored in Home Assistant)."""
+        """Sign into Aqara Cloud via LumiCore, or skip if using local 2D mmWave sensors only."""
         errors: dict[str, str] = {}
         if user_input is not None:
+            if user_input.get("skip_aqara") and self._reauth_entry is None:
+                return self._create_entry()
             account = str(user_input.get(CONF_ACCOUNT) or "").strip()
             password = str(user_input.get(CONF_PASSWORD) or "")
             country = str(user_input.get(CONF_COUNTRY) or DEFAULT_COUNTRY).strip().upper()
-            session = async_get_clientsession(self.hass)
-            try:
-                status, data = await _daemon_request(
-                    session,
-                    self._daemon_url,
-                    self._api_token,
-                    "POST",
-                    "/api/v1/auth/login",
-                    {"account": account, "password": password, "country": country},
-                )
-                if status == 200 and data.get("signed_in"):
-                    if self._reauth_entry is not None:
-                        await self.hass.config_entries.async_reload(
-                            self._reauth_entry.entry_id
-                        )
-                        return self.async_abort(reason="reauth_successful")
-                    return self._create_entry()
-                if status == 401:
-                    errors["base"] = "invalid_auth"
-                else:
-                    errors["base"] = "cannot_connect"
-            except (aiohttp.ClientError, TimeoutError):
-                errors["base"] = "cannot_connect"
-            except Exception:  # noqa: BLE001
-                _LOGGER.exception("Unexpected error during Aqara Cloud sign-in")
-                errors["base"] = "unknown"
-
-        schema = vol.Schema(
-            {
-                vol.Required(CONF_ACCOUNT): TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.EMAIL)
-                ),
-                vol.Required(CONF_PASSWORD): TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.PASSWORD)
-                ),
-                vol.Required(CONF_COUNTRY, default=DEFAULT_COUNTRY): SelectSelector(
-                    SelectSelectorConfig(
-                        options=COUNTRIES, mode=SelectSelectorMode.DROPDOWN
+            if not account or not password:
+                errors["base"] = "invalid_auth"
+            else:
+                session = async_get_clientsession(self.hass)
+                try:
+                    status, data = await _daemon_request(
+                        session,
+                        self._daemon_url,
+                        self._api_token,
+                        "POST",
+                        "/api/v1/auth/login",
+                        {"account": account, "password": password, "country": country},
                     )
-                ),
-            }
-        )
+                    if status == 200 and data.get("signed_in"):
+                        if self._reauth_entry is not None:
+                            await self.hass.config_entries.async_reload(
+                                self._reauth_entry.entry_id
+                            )
+                            return self.async_abort(reason="reauth_successful")
+                        return self._create_entry()
+                    if status == 401:
+                        errors["base"] = "invalid_auth"
+                    else:
+                        errors["base"] = "cannot_connect"
+                except (aiohttp.ClientError, TimeoutError):
+                    errors["base"] = "cannot_connect"
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("Unexpected error during Aqara Cloud sign-in")
+                    errors["base"] = "unknown"
+
+        fields: dict[Any, Any] = {
+            vol.Optional(CONF_ACCOUNT, default=""): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.EMAIL)
+            ),
+            vol.Optional(CONF_PASSWORD, default=""): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD)
+            ),
+            vol.Required(CONF_COUNTRY, default=DEFAULT_COUNTRY): SelectSelector(
+                SelectSelectorConfig(
+                    options=COUNTRIES, mode=SelectSelectorMode.DROPDOWN
+                )
+            ),
+        }
+        if self._reauth_entry is None:
+            fields[vol.Optional("skip_aqara", default=False)] = BooleanSelector()
+        schema = vol.Schema(fields)
         return self.async_show_form(
             step_id="aqara_login", data_schema=schema, errors=errors
         )
@@ -354,6 +361,10 @@ class LumiCoreOptionsFlow(config_entries.OptionsFlow):
                 vol.Required(
                     OPT_OCCUPANCY_GATED,
                     default=opts.get(OPT_OCCUPANCY_GATED, True),
+                ): BooleanSelector(),
+                vol.Required(
+                    OPT_OVERLAP_DEDUP,
+                    default=opts.get(OPT_OVERLAP_DEDUP, True),
                 ): BooleanSelector(),
                 vol.Required(
                     OPT_MIN_SEPARATION,
