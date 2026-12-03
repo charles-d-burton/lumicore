@@ -3,6 +3,12 @@
 All notable changes to **LumiCore** are documented in this file.
 *(The Home Assistant App changelog is also mirrored in [`lumicore/CHANGELOG.md`](lumicore/CHANGELOG.md) so Home Assistant Supervisor displays release notes directly in the Apps UI.)*
 
+## [0.4.1] - 2026-12-03
+
+### Changed
+- Restyled **LumiCore Studio** to match Home Assistant's native Light and Dark color schemes (`#fafafa` / `#ffffff` Light, `#111111` / `#1c1c1c` Dark, HA `#03a9f4` accent, Roboto typography), automatically syncing live Home Assistant theme variables inside Ingress with an `Auto / Light / Dark` toggle.
+- Added smooth animated target gliding on the 16×20 radar grid (~5 Hz position streaming while Studio viewer lease is active + persistent interpolated target dots).
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

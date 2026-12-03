@@ -5,26 +5,93 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>LumiCore — Aqara Presence & Zone Studio</title>
 <style>
+  /* Home Assistant Light Mode (default) */
   :root {
-    --bg: #0b1222;
-    --panel: #111c33;
-    --panel-alt: #162442;
-    --border: #24375c;
-    --text: #e6eefb;
-    --muted: #8ea4cc;
-    --accent: #38bdf8;
-    --teal: #2dd4bf;
-    --danger: #f87171;
-    --warn: #fbbf24;
-    --ok: #34d399;
+    --bg: #fafafa;
+    --header-bg: #ffffff;
+    --panel: #ffffff;
+    --panel-alt: #f5f5f5;
+    --panel-hover: #eeeeee;
+    --border: rgba(0, 0, 0, 0.12);
+    --text: #212121;
+    --muted: #727272;
+    --accent: #03a9f4;
+    --accent-hover: #0288d1;
+    --accent-soft: rgba(3, 169, 244, 0.12);
+    --teal: #009688;
+    --danger: #db4437;
+    --danger-soft: rgba(219, 68, 55, 0.10);
+    --warn: #ff9800;
+    --ok: #43a047;
+    --grid-bg: #f1f4f8;
+    --grid-line: rgba(0, 0, 0, 0.08);
+    --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+    --label-bg: rgba(33, 33, 33, 0.78);
+    --label-fg: #ffffff;
+    --cell-edit-outline: #03a9f4;
   }
+
+  /* Home Assistant Dark Mode */
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #111111;
+      --header-bg: #1c1c1c;
+      --panel: #1c1c1c;
+      --panel-alt: #262626;
+      --panel-hover: #2e2e2e;
+      --border: rgba(225, 225, 225, 0.12);
+      --text: #e1e1e1;
+      --muted: #9b9b9b;
+      --accent: #03a9f4;
+      --accent-hover: #29b6f6;
+      --accent-soft: rgba(3, 169, 244, 0.16);
+      --teal: #26a69a;
+      --danger: #ef5350;
+      --danger-soft: rgba(239, 83, 80, 0.15);
+      --warn: #ffa726;
+      --ok: #4caf50;
+      --grid-bg: #151515;
+      --grid-line: rgba(255, 255, 255, 0.07);
+      --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      --label-bg: rgba(17, 17, 17, 0.82);
+      --label-fg: #ffffff;
+      --cell-edit-outline: #ffffff;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #111111;
+    --header-bg: #1c1c1c;
+    --panel: #1c1c1c;
+    --panel-alt: #262626;
+    --panel-hover: #2e2e2e;
+    --border: rgba(225, 225, 225, 0.12);
+    --text: #e1e1e1;
+    --muted: #9b9b9b;
+    --accent: #03a9f4;
+    --accent-hover: #29b6f6;
+    --accent-soft: rgba(3, 169, 244, 0.16);
+    --teal: #26a69a;
+    --danger: #ef5350;
+    --danger-soft: rgba(239, 83, 80, 0.15);
+    --warn: #ffa726;
+    --ok: #4caf50;
+    --grid-bg: #151515;
+    --grid-line: rgba(255, 255, 255, 0.07);
+    --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    --label-bg: rgba(17, 17, 17, 0.82);
+    --label-fg: #ffffff;
+    --cell-edit-outline: #ffffff;
+  }
+
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: Roboto, "Noto Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     background: var(--bg);
     color: var(--text);
     line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
   }
   header {
     display: flex;
@@ -32,34 +99,35 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 14px 20px;
-    background: linear-gradient(90deg, #0d172c, #132544);
+    min-height: 56px;
+    padding: 10px 20px;
+    background: var(--header-bg);
     border-bottom: 1px solid var(--border);
   }
   .brand {
     display: flex;
     align-items: center;
     gap: 10px;
-    font-weight: 700;
-    font-size: 18px;
-    letter-spacing: 0.3px;
+    font-weight: 500;
+    font-size: 20px;
+    letter-spacing: 0.01em;
+    color: var(--text);
   }
   .brand-dot {
-    width: 12px; height: 12px; border-radius: 50%;
+    width: 10px; height: 10px; border-radius: 50%;
     background: var(--accent);
-    box-shadow: 0 0 12px var(--accent);
   }
   .pill {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 500;
     background: var(--panel-alt); border: 1px solid var(--border); color: var(--muted);
   }
-  .pill.ok { color: var(--ok); border-color: rgba(52,211,153,0.4); }
-  .pill.live { color: var(--accent); border-color: rgba(56,189,248,0.5); }
-  .pill.err { color: var(--danger); border-color: rgba(248,113,113,0.5); }
+  .pill.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+  .pill.live { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+  .pill.err { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
   main {
     display: grid;
-    grid-template-columns: 280px minmax(360px, 1fr) 320px;
+    grid-template-columns: 280px minmax(360px, 1fr) 330px;
     gap: 16px;
     padding: 16px;
     max-width: 1480px;
@@ -72,57 +140,61 @@
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 12px;
-    padding: 14px;
+    padding: 16px;
+    box-shadow: var(--card-shadow);
   }
   h2 {
-    margin: 0 0 10px;
-    font-size: 14px;
+    margin: 0 0 12px;
+    font-size: 13px;
+    font-weight: 500;
     text-transform: uppercase;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.06em;
     color: var(--muted);
   }
   .device-list { display: flex; flex-direction: column; gap: 8px; }
   .device-item {
     padding: 10px 12px;
-    border-radius: 9px;
+    border-radius: 10px;
     background: var(--panel-alt);
     border: 1px solid var(--border);
     cursor: pointer;
     transition: border-color 0.15s, background 0.15s;
   }
-  .device-item:hover { border-color: var(--accent); }
+  .device-item:hover { background: var(--panel-hover); border-color: var(--accent); }
   .device-item.active {
     border-color: var(--accent);
-    background: rgba(56,189,248,0.12);
+    background: var(--accent-soft);
   }
-  .device-title { font-weight: 600; font-size: 14px; }
+  .device-title { font-weight: 500; font-size: 14px; color: var(--text); }
   .device-meta { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; margin-top: 4px; }
   .toolbar {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
     gap: 8px; margin-bottom: 12px;
   }
-  .btn-group { display: flex; flex-wrap: wrap; gap: 6px; }
+  .btn-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   button, select, input[type="text"], input[type="number"] {
     background: var(--panel-alt);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 7px 11px;
+    padding: 7px 12px;
+    font-family: inherit;
     font-size: 13px;
   }
-  button { cursor: pointer; font-weight: 600; }
-  button:hover { border-color: var(--accent); }
-  button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
-  button.primary:hover { background: #0369a1; }
-  button.danger { background: rgba(248,113,113,0.14); border-color: rgba(248,113,113,0.45); color: #fca5a5; }
-  button.active-tool { background: rgba(56,189,248,0.22); border-color: var(--accent); color: #fff; }
+  button { cursor: pointer; font-weight: 500; transition: background 0.15s, border-color 0.15s; }
+  button:hover { background: var(--panel-hover); border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+  button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.danger { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 45%, transparent); color: var(--danger); }
+  button.danger:hover { background: color-mix(in srgb, var(--danger) 20%, transparent); }
+  button.active-tool { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
   .grid-wrap {
     position: relative;
     width: 100%;
     max-width: 560px;
     margin: 0 auto;
     aspect-ratio: 16 / 20;
-    background: #080f1d;
+    background: var(--grid-bg);
     border: 1px solid var(--border);
     border-radius: 10px;
     overflow: hidden;
@@ -130,10 +202,10 @@
     touch-action: none;
   }
   .sensor-badge {
-    position: absolute; top: 2px; left: 50%; transform: translateX(-50%);
-    z-index: 5; font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
-    background: rgba(56,189,248,0.2); border: 1px solid rgba(56,189,248,0.6);
-    color: #bae6fd; padding: 1px 8px; border-radius: 999px; pointer-events: none;
+    position: absolute; top: 4px; left: 50%; transform: translateX(-50%);
+    z-index: 5; font-size: 10px; font-weight: 600; letter-spacing: 0.06em;
+    background: var(--panel); border: 1px solid var(--accent);
+    color: var(--accent); padding: 2px 8px; border-radius: 999px; pointer-events: none;
   }
   .grid {
     display: grid;
@@ -142,13 +214,13 @@
     width: 100%; height: 100%;
   }
   .cell {
-    border-right: 1px solid rgba(148,163,184,0.09);
-    border-bottom: 1px solid rgba(148,163,184,0.09);
+    border-right: 1px solid var(--grid-line);
+    border-bottom: 1px solid var(--grid-line);
     cursor: crosshair;
   }
   .cell.selected-edit {
-    outline: 1.5px solid rgba(255,255,255,0.85);
-    outline-offset: -1.5px;
+    outline: 2px solid var(--cell-edit-outline);
+    outline-offset: -2px;
   }
   .overlay {
     position: absolute; inset: 0; pointer-events: none; z-index: 4;
@@ -156,19 +228,32 @@
   .target-dot {
     position: absolute;
     width: 16px; height: 16px;
-    transform: translate(-50%, -50%);
+    transform: translate(-50%, -50%) scale(1);
     border-radius: 50%;
-    background: var(--teal);
-    border: 2px solid #fff;
-    box-shadow: 0 0 14px var(--teal), 0 0 28px rgba(45,212,191,0.65);
+    background: var(--accent);
+    border: 2px solid #ffffff;
+    box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 80%, transparent);
+    transition: left 240ms cubic-bezier(0.22, 1, 0.36, 1),
+                top 240ms cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 220ms ease,
+                transform 220ms ease;
+    will-change: left, top, opacity, transform;
+  }
+  .target-dot.entering {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.4);
+  }
+  .target-dot.leaving {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.4);
   }
   .zone-label {
     position: absolute;
     transform: translate(-50%, -50%);
-    font-size: 11px; font-weight: 700;
-    color: #fff; text-shadow: 0 1px 4px #000;
-    background: rgba(8,15,29,0.55);
-    padding: 1px 6px; border-radius: 4px;
+    font-size: 11px; font-weight: 500;
+    color: var(--label-fg);
+    background: var(--label-bg);
+    padding: 2px 7px; border-radius: 6px;
     white-space: nowrap;
   }
   .zone-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; max-height: 260px; overflow-y: auto; }
@@ -178,25 +263,26 @@
     background: var(--panel-alt); border: 1px solid var(--border); cursor: pointer;
     font-size: 13px;
   }
-  .zone-row.active { border-color: var(--accent); background: rgba(56,189,248,0.14); }
+  .zone-row:hover { background: var(--panel-hover); }
+  .zone-row.active { border-color: var(--accent); background: var(--accent-soft); }
   .swatch { width: 12px; height: 12px; border-radius: 3px; flex-shrink: 0; }
   .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; font-size: 12px; color: var(--muted); }
   .field-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 13px; }
   .legend {
-    display: flex; flex-wrap: wrap; gap: 10px; justify-content: center;
-    margin-top: 10px; font-size: 12px; color: var(--muted);
+    display: flex; flex-wrap: wrap; gap: 12px; justify-content: center;
+    margin-top: 12px; font-size: 12px; color: var(--muted);
   }
   .legend span { display: inline-flex; align-items: center; gap: 5px; }
   .toast {
     position: fixed; bottom: 18px; right: 18px; z-index: 99;
-    background: #162442; border: 1px solid var(--accent); color: var(--text);
+    background: var(--panel); border: 1px solid var(--accent); color: var(--text);
     padding: 10px 14px; border-radius: 10px; font-size: 13px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
     opacity: 0; pointer-events: none; transition: opacity 0.2s;
   }
   .toast.show { opacity: 1; }
   .empty { color: var(--muted); font-size: 13px; text-align: center; padding: 24px 8px; }
-  .backup-list { font-size: 11px; color: var(--muted); max-height: 110px; overflow-y: auto; margin-top: 6px; }
+  .backup-list { font-size: 11px; color: var(--muted); max-height: 110px; overflow-y: auto; margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -209,6 +295,7 @@
     <span id="pill-ws" class="pill">Connecting...</span>
     <span id="pill-auth" class="pill">Auth: ...</span>
     <span id="pill-people" class="pill live">People: 0</span>
+    <button id="btn-theme" style="font-size:12px;padding:4px 10px;" title="Switch Light / Dark / Auto (Home Assistant)">Theme: Auto</button>
   </div>
 </header>
 
@@ -272,14 +359,15 @@
       <div class="sensor-badge">FP2 SENSOR</div>
       <div class="grid" id="grid"></div>
       <div class="overlay" id="overlay"></div>
+      <div class="overlay" id="overlay-targets" style="z-index:6;"></div>
     </div>
 
     <div class="legend">
-      <span><i class="swatch" style="background:rgba(56,189,248,0.55)"></i>Detection</span>
-      <span><i class="swatch" style="background:rgba(248,113,113,0.55)"></i>Interference</span>
-      <span><i class="swatch" style="background:rgba(251,191,36,0.55)"></i>Entrance</span>
-      <span><i class="swatch" style="background:rgba(148,163,184,0.45)"></i>Edge</span>
-      <span><i class="swatch" style="background:var(--teal);border-radius:50%"></i>Live Person</span>
+      <span><i class="swatch" style="background:rgba(3,169,244,0.45)"></i>Detection</span>
+      <span><i class="swatch" style="background:rgba(219,68,55,0.45)"></i>Interference</span>
+      <span><i class="swatch" style="background:rgba(255,152,0,0.48)"></i>Entrance</span>
+      <span><i class="swatch" style="background:rgba(158,158,158,0.40)"></i>Edge</span>
+      <span><i class="swatch" style="background:var(--accent);border-radius:50%"></i>Live Person</span>
     </div>
   </section>
 
@@ -353,11 +441,89 @@
 <script>
 (() => {
   const DETECTION_COLORS = [
-    "rgba(56,189,248,0.45)", "rgba(45,212,191,0.45)", "rgba(129,140,248,0.45)",
-    "rgba(167,139,250,0.45)", "rgba(52,211,153,0.45)", "rgba(244,114,182,0.45)",
-    "rgba(96,165,250,0.45)", "rgba(34,211,238,0.45)"
+    "rgba(3,169,244,0.42)", "rgba(0,150,136,0.42)", "rgba(63,81,181,0.42)",
+    "rgba(156,39,176,0.38)", "rgba(76,175,80,0.40)", "rgba(233,30,99,0.38)",
+    "rgba(33,150,243,0.42)", "rgba(0,188,212,0.42)"
   ];
   const REGION_NAMES = { 0: "Detection", 1: "Interference", 2: "Entrance", 3: "Edge" };
+
+  // Match Home Assistant's active Light / Dark theme automatically when inside Ingress
+  let themePref = localStorage.getItem("lumicore_theme") || "auto";
+
+  function parseLuminance(cssColor) {
+    const s = String(cssColor || "").trim();
+    if (s.startsWith("#")) {
+      const hex = s.slice(1);
+      if (hex.length === 3) {
+        const r = parseInt(hex[0] + hex[0], 16);
+        const g = parseInt(hex[1] + hex[1], 16);
+        const b = parseInt(hex[2] + hex[2], 16);
+        return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      }
+      if (hex.length >= 6) {
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      }
+    }
+    const m = s.match(/\d+(\.\d+)?/g);
+    if (!m || m.length < 3) return null;
+    const [r, g, b] = m.slice(0, 3).map(Number);
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  }
+
+  function applyTheme() {
+    const root = document.documentElement;
+    // Clear any prior synced inline HA variables before re-evaluating
+    for (const v of ["--bg", "--header-bg", "--panel", "--panel-alt", "--text", "--muted", "--accent", "--border"]) {
+      root.style.removeProperty(v);
+    }
+    if (themePref === "light" || themePref === "dark") {
+      root.setAttribute("data-theme", themePref);
+      $("btn-theme").textContent = `Theme: ${themePref === "dark" ? "Dark" : "Light"}`;
+      return;
+    }
+    root.removeAttribute("data-theme");
+    $("btn-theme").textContent = "Theme: Auto";
+    // If running inside Home Assistant Ingress (same-origin iframe), pull HA's live CSS theme vars
+    try {
+      if (window.parent && window.parent !== window && window.parent.document) {
+        const haStyle = window.parent.getComputedStyle(window.parent.document.documentElement);
+        const haBg = haStyle.getPropertyValue("--primary-background-color").trim();
+        const haCard = haStyle.getPropertyValue("--card-background-color").trim();
+        const haSec = haStyle.getPropertyValue("--secondary-background-color").trim();
+        const haText = haStyle.getPropertyValue("--primary-text-color").trim();
+        const haMuted = haStyle.getPropertyValue("--secondary-text-color").trim();
+        const haAccent = haStyle.getPropertyValue("--primary-color").trim();
+        const haDivider = haStyle.getPropertyValue("--divider-color").trim();
+        const haHeader = haStyle.getPropertyValue("--app-header-background-color").trim();
+
+        const lum = parseLuminance(haBg || haCard);
+        if (lum !== null) root.setAttribute("data-theme", lum < 0.5 ? "dark" : "light");
+        if (haBg) root.style.setProperty("--bg", haBg);
+        if (haCard) {
+          root.style.setProperty("--panel", haCard);
+          root.style.setProperty("--header-bg", haHeader && lum !== null && lum < 0.5 ? haCard : haCard);
+        }
+        if (haSec) root.style.setProperty("--panel-alt", haSec);
+        if (haText) root.style.setProperty("--text", haText);
+        if (haMuted) root.style.setProperty("--muted", haMuted);
+        if (haAccent) root.style.setProperty("--accent", haAccent);
+        if (haDivider) root.style.setProperty("--border", haDivider);
+      }
+    } catch (_) {}
+  }
+
+  function watchHATheme() {
+    applyTheme();
+    try {
+      if (window.parent && window.parent !== window && window.parent.document) {
+        const obs = new MutationObserver(() => { if (themePref === "auto") applyTheme(); });
+        obs.observe(window.parent.document.documentElement, { attributes: true, attributeFilter: ["style", "class"] });
+      }
+    } catch (_) {}
+  }
 
   let hub = null;
   let activeDid = null;
@@ -367,6 +533,7 @@
   let showDoorHeatmap = false;
   let leaseTimer = null;
   let streamingLeaseDid = null;
+  const targetDotEls = new Map(); // stable key -> DOM element for smooth CSS gliding
 
   const $ = (id) => document.getElementById(id);
   const apiUrl = (path) => new URL(path.replace(/^\//, ""), window.location.href).toString();
@@ -392,9 +559,9 @@
   }
 
   function zoneColor(z, idx) {
-    if (z.regionType === 1) return "rgba(248,113,113,0.48)";
-    if (z.regionType === 2) return "rgba(251,191,36,0.48)";
-    if (z.regionType === 3) return "rgba(148,163,184,0.36)";
+    if (z.regionType === 1) return "rgba(219,68,55,0.45)";
+    if (z.regionType === 2) return "rgba(255,152,0,0.46)";
+    if (z.regionType === 3) return "rgba(158,158,158,0.36)";
     return DETECTION_COLORS[(z.colorId || idx) % DETECTION_COLORS.length];
   }
 
@@ -471,7 +638,51 @@
     if (streamingLeaseDid && streamingLeaseDid !== did) stopViewerLease();
     activeDid = did;
     editingZone = null;
+    clearTargetDots();
     renderDevices();
+  }
+
+  function clearTargetDots() {
+    for (const el of targetDotEls.values()) el.remove();
+    targetDotEls.clear();
+  }
+
+  function renderTargets(dev) {
+    const layer = $("overlay-targets");
+    const clusters = (dev && dev.tracking && dev.tracking.clusters) || [];
+    const seen = new Set();
+
+    clusters.forEach((cl, idx) => {
+      const key = (cl.member_ids && cl.member_ids.length)
+        ? `id_${cl.member_ids[0]}`
+        : `idx_${idx}`;
+      seen.add(key);
+      const leftPct = `${Math.max(0, Math.min(100, (cl.col / 16) * 100))}%`;
+      const topPct = `${Math.max(0, Math.min(100, (cl.row / 20) * 100))}%`;
+
+      let dot = targetDotEls.get(key);
+      if (!dot) {
+        dot = document.createElement("div");
+        dot.className = "target-dot entering";
+        dot.style.left = leftPct;
+        dot.style.top = topPct;
+        layer.appendChild(dot);
+        targetDotEls.set(key, dot);
+        requestAnimationFrame(() => dot.classList.remove("entering"));
+      } else {
+        dot.classList.remove("leaving");
+        dot.style.left = leftPct;
+        dot.style.top = topPct;
+      }
+    });
+
+    for (const [key, dot] of Array.from(targetDotEls.entries())) {
+      if (!seen.has(key)) {
+        targetDotEls.delete(key);
+        dot.classList.add("leaving");
+        setTimeout(() => dot.remove(), 230);
+      }
+    }
   }
 
   function activeDevice() {
@@ -705,14 +916,8 @@
       }
     }
 
-    // Plot live clustered person dots
-    for (const cl of (dev.tracking && dev.tracking.clusters) || []) {
-      const dot = document.createElement("div");
-      dot.className = "target-dot";
-      dot.style.left = `${(cl.col / 16) * 100}%`;
-      dot.style.top = `${(cl.row / 20) * 100}%`;
-      overlay.appendChild(dot);
-    }
+    // Smoothly glide persistent live person target dots without destroying DOM nodes
+    renderTargets(dev);
   }
 
   async function startViewerLease(did) {
@@ -920,6 +1125,14 @@
     }
   });
 
+  $("btn-theme").onclick = () => {
+    const order = ["auto", "light", "dark"];
+    themePref = order[(order.indexOf(themePref) + 1) % order.length];
+    localStorage.setItem("lumicore_theme", themePref);
+    applyTheme();
+  };
+
+  watchHATheme();
   buildGridDOM();
   connectWS();
 })();

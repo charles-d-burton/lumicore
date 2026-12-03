@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"sync"
@@ -49,6 +50,8 @@ type LiveTracker struct {
 	statuses    map[string]string
 	streaming   map[string]bool
 	reachable   map[string]bool
+	lastEmitAt  map[string]time.Time
+	lastEmitPos map[string][]Cluster
 	wakeCh      chan struct{}
 	cancel      context.CancelFunc
 	doneCh      chan struct{}
@@ -94,6 +97,8 @@ func NewLiveTracker(cloud *aqara.Client, leases *LeaseManager, filterCfg FilterC
 		statuses:    make(map[string]string),
 		streaming:   make(map[string]bool),
 		reachable:   make(map[string]bool),
+		lastEmitAt:  make(map[string]time.Time),
+		lastEmitPos: make(map[string][]Cluster),
 		wakeCh:      make(chan struct{}, 1),
 		resubPeriod: ResubscribePeriod,
 		hbPeriod:    aqara.ViewHeartbeatPeriod,
@@ -487,9 +492,41 @@ func (t *LiveTracker) handleFrame(did string, targets []aqara.RawTarget) {
 		valid := f.FilterValidTargets(targets)
 		fastExit = t.doors.ObserveFrame(did, now, valid, f.EntranceBlocks())
 	}
-	if f.IngestWithDoor(now, targets, fastExit) || !wasLive {
+	changed := f.IngestWithDoor(now, targets, fastExit)
+	// Stream smooth ~4 Hz position updates whenever a person moves >= 0.15 blocks (0 extra Aqara API calls)
+	// so LumiCore Studio dots glide smoothly across the 16x20 grid instead of jumping between zones.
+	curClusters := f.Snapshot(did, StatusLive, true, true).Clusters
+	smoothEmit := false
+	if !changed {
+		t.mu.Lock()
+		minPeriod := 250 * time.Millisecond
+		if t.leases.HasViewerLease(did) {
+			minPeriod = 180 * time.Millisecond
+		}
+		if now.Sub(t.lastEmitAt[did]) >= minPeriod && clustersMoved(t.lastEmitPos[did], curClusters, 0.15) {
+			smoothEmit = true
+		}
+		t.mu.Unlock()
+	}
+	if changed || !wasLive || smoothEmit {
+		t.mu.Lock()
+		t.lastEmitAt[did] = now
+		t.lastEmitPos[did] = curClusters
+		t.mu.Unlock()
 		t.emitSnapshot(did)
 	}
+}
+
+func clustersMoved(prev, cur []Cluster, minDelta float64) bool {
+	if len(prev) != len(cur) {
+		return true
+	}
+	for i := range cur {
+		if math.Hypot(cur[i].Col-prev[i].Col, cur[i].Row-prev[i].Row) >= minDelta {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *LiveTracker) tickAllFilters() {

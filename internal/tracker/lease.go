@@ -135,6 +135,23 @@ func (m *LeaseManager) ReleaseViewer(did, viewerID string) {
 	}
 }
 
+// HasViewerLease reports whether an interactive viewer (e.g. LumiCore Studio Web UI) holds an active lease.
+func (m *LeaseManager) HasViewerLease(did string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	vMap, ok := m.viewers[did]
+	if !ok {
+		return false
+	}
+	now := m.clock()
+	for _, until := range vMap {
+		if until.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *LeaseManager) RefuseDevice(did string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
