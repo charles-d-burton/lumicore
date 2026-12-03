@@ -37,14 +37,19 @@ type DeviceMeta struct {
 	Occupied bool   `json:"occupied"`
 }
 
-// DeviceState combines metadata, driver-reported entity values, live tracking, and zone backups.
+// DeviceState combines metadata, driver-reported entity values, live tracking, zone correlations, and backups.
 type DeviceState struct {
-	Meta       DeviceMeta                `json:"meta"`
-	Values     map[string]any            `json:"values"`
-	Attributes map[string]map[string]any `json:"attributes,omitempty"`
-	Tracking   tracker.RoomSnapshot      `json:"tracking"`
-	Zones      []aqara.Zone              `json:"zones,omitempty"`
-	Backups    []string                  `json:"backups,omitempty"`
+	Meta          DeviceMeta                `json:"meta"`
+	Values        map[string]any            `json:"values"`
+	Attributes    map[string]map[string]any `json:"attributes,omitempty"`
+	Tracking      tracker.RoomSnapshot      `json:"tracking"`
+	Zones         []aqara.Zone              `json:"zones,omitempty"`
+	LocalEntities []tracker.LocalEntity     `json:"local_entities,omitempty"`
+	ZoneLinks     []tracker.ZoneLink        `json:"zone_links,omitempty"`
+	IgnoredZones  []string                  `json:"ignored_zones,omitempty"`
+	Doors         tracker.DoorReport        `json:"doors,omitempty"`
+	Learning      *devices.LearningReport   `json:"learning,omitempty"`
+	Backups       []string                  `json:"backups,omitempty"`
 }
 
 // HubSnapshot is the complete state payload returned by GET /api/v1/devices and WS init.
@@ -63,6 +68,8 @@ type Server struct {
 	registry   *devices.Registry
 	leases     *tracker.LeaseManager
 	live       *tracker.LiveTracker
+	correlator *tracker.ZoneCorrelator
+	doors      *tracker.DoorLearner
 	mqttClient *mqtt.Client
 	stateDir   string
 	apiToken   string
@@ -94,10 +101,19 @@ func New(
 	if log == nil {
 		log = slog.Default()
 	}
+	corrPath := ""
+	doorsPath := ""
+	if stateDir != "" {
+		corrPath = filepath.Join(stateDir, "correlations.json")
+		doorsPath = filepath.Join(stateDir, "doors.json")
+	}
+	doorLearner := tracker.NewDoorLearner(doorsPath)
 	s := &Server{
 		cloud:      cloud,
 		registry:   registry,
 		leases:     leases,
+		correlator: tracker.NewZoneCorrelator(corrPath),
+		doors:      doorLearner,
 		mqttClient: mqttClient,
 		stateDir:   stateDir,
 		apiToken:   apiToken,
@@ -109,7 +125,8 @@ func New(
 		zones:      make(map[string][]aqara.Zone),
 		wsClients:  make(map[*ws.Conn]struct{}),
 	}
-	s.live = tracker.NewLiveTracker(cloud, leases, filterCfg, s.onTrackEvent, log, liveOpts...)
+	allOpts := append([]tracker.LiveOption{tracker.WithDoorLearner(doorLearner)}, liveOpts...)
+	s.live = tracker.NewLiveTracker(cloud, leases, filterCfg, s.onTrackEvent, log, allOpts...)
 	return s
 }
 
@@ -235,7 +252,14 @@ func (s *Server) registerDeviceInternal(serial, model, driverName, name, area st
 	s.mu.Unlock()
 
 	if drvInfo.SupportsLiveTrack {
+		s.doors.SetRoomName(did, name)
+		if binder, ok := drv.(interface{ AttachDoorLearner(*tracker.DoorLearner) }); ok {
+			binder.AttachDoorLearner(s.doors)
+		}
 		s.live.EnsureDevice(did)
+		if ignored := s.correlator.IgnoredZones(did); len(ignored) > 0 {
+			s.live.SetIgnoredZones(did, ignored)
+		}
 		s.live.SetOccupied(did, occupied)
 	}
 	return *meta, nil
@@ -364,17 +388,56 @@ func (s *Server) deviceState(did string) DeviceState {
 	if cs, ok := attrs["cloud_status"]; ok {
 		cs["backups"] = backups
 	}
+	zoneLinks := s.correlator.Resolve(did, zones)
+	ignored := s.correlator.IgnoredZones(did)
+	if pc, ok := attrs["people_count"]; ok {
+		if len(ignored) > 0 {
+			pc["ignored_zones"] = ignored
+		}
+		if len(zoneLinks) > 0 {
+			linkMap := make(map[string]string, len(zoneLinks))
+			for _, l := range zoneLinks {
+				linkMap[l.ZoneName] = l.EntityID
+			}
+			pc["homekit_zone_links"] = linkMap
+		}
+	}
+	var learning *devices.LearningReport
+	if learner, ok := drv.(devices.Learner); ok {
+		rep := learner.Report(did)
+		learning = &rep
+	}
 	return DeviceState{
-		Meta:       m,
-		Values:     vals,
-		Attributes: attrs,
-		Tracking:   snap,
-		Zones:      zones,
-		Backups:    backups,
+		Meta:          m,
+		Values:        vals,
+		Attributes:    attrs,
+		Tracking:      snap,
+		Zones:         zones,
+		LocalEntities: s.correlator.LocalEntities(did),
+		ZoneLinks:     zoneLinks,
+		IgnoredZones:  ignored,
+		Doors:         s.doors.Snapshot(did),
+		Learning:      learning,
+		Backups:       backups,
 	}
 }
 
 func (s *Server) onTrackEvent(snap tracker.RoomSnapshot) {
+	// If exactly one specific local zone entity is ON and exactly one Aqara zone has a radar target,
+	// reinforce empirical co-occurrence correlation even when HomeKit fired before cloud streaming started.
+	if active := s.live.ActiveRangeIDs(snap.DID); len(active) == 1 {
+		var onSpecific []string
+		for _, le := range s.correlator.LocalEntities(snap.DID) {
+			if le.State == "on" && !strings.HasSuffix(strings.ToLower(le.EntityID), "_presence_sensor_1") &&
+				!strings.HasSuffix(strings.ToLower(le.Name), "presence") {
+				onSpecific = append(onSpecific, le.EntityID)
+			}
+		}
+		if len(onSpecific) == 1 {
+			s.correlator.ObserveLocalOn(snap.DID, onSpecific[0], active)
+		}
+	}
+
 	s.mu.RLock()
 	meta := s.devices[snap.DID]
 	s.mu.RUnlock()
@@ -437,6 +500,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/devices/{did}/zones", s.handleSaveZone)
 	mux.HandleFunc("DELETE /api/v1/devices/{did}/zones/{range_id}", s.handleDeleteZone)
 	mux.HandleFunc("POST /api/v1/devices/{did}/zones/backup", s.handleBackupZones)
+	mux.HandleFunc("POST /api/v1/devices/{did}/zone-links", s.handleSetZoneLink)
+	mux.HandleFunc("POST /api/v1/devices/{did}/ignored-zones", s.handleSetIgnoredZones)
+	mux.HandleFunc("GET /api/v1/devices/{did}/learning", s.handleGetLearning)
+	mux.HandleFunc("POST /api/v1/devices/{did}/learning/apply", s.handleApplyLearning)
+	mux.HandleFunc("POST /api/v1/devices/{did}/learning/reset", s.handleResetLearning)
+	mux.HandleFunc("POST /api/v1/devices/{did}/doors/apply", s.handleApplyDoors)
+	mux.HandleFunc("POST /api/v1/devices/{did}/doors/reset", s.handleResetDoors)
 	mux.HandleFunc("POST /api/v1/config", s.handleUpdateConfig)
 	mux.HandleFunc("GET /api/v1/ws", s.handleWS)
 
@@ -535,12 +605,13 @@ func (s *Server) handleListDevices(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleRegisterDevices(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Devices []struct {
-			Serial   string `json:"serial"`
-			Model    string `json:"model"`
-			Driver   string `json:"driver"`
-			Name     string `json:"name"`
-			Area     string `json:"area"`
-			Occupied bool   `json:"occupied"`
+			Serial        string                `json:"serial"`
+			Model         string                `json:"model"`
+			Driver        string                `json:"driver"`
+			Name          string                `json:"name"`
+			Area          string                `json:"area"`
+			Occupied      bool                  `json:"occupied"`
+			LocalEntities []tracker.LocalEntity `json:"local_entities"`
 		} `json:"devices"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -554,6 +625,9 @@ func (s *Server) handleRegisterDevices(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		if len(d.LocalEntities) > 0 {
+			s.correlator.SetLocalEntities(meta.DID, d.LocalEntities)
+		}
 		registered = append(registered, meta)
 	}
 	if s.cloud.Status().SignedIn {
@@ -562,21 +636,35 @@ func (s *Server) handleRegisterDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"devices": registered})
 }
 
+func (s *Server) applyOccupancyUpdate(did string, occupied bool, entityID string, entityOccupied *bool) {
+	s.mu.Lock()
+	if m, ok := s.devices[did]; ok {
+		m.Occupied = occupied
+	}
+	s.mu.Unlock()
+	if entityID != "" && entityOccupied != nil {
+		s.correlator.UpdateLocalState(did, entityID, *entityOccupied)
+		if *entityOccupied {
+			if active := s.live.ActiveRangeIDs(did); len(active) > 0 {
+				s.correlator.ObserveLocalOn(did, entityID, active)
+			}
+		}
+	}
+	s.live.SetOccupied(did, occupied)
+}
+
 func (s *Server) handleSetOccupancy(w http.ResponseWriter, r *http.Request) {
 	did := r.PathValue("did")
 	var req struct {
-		Occupied bool `json:"occupied"`
+		Occupied       bool   `json:"occupied"`
+		EntityID       string `json:"entity_id"`
+		EntityOccupied *bool  `json:"entity_occupied"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	s.mu.Lock()
-	if m, ok := s.devices[did]; ok {
-		m.Occupied = req.Occupied
-	}
-	s.mu.Unlock()
-	s.live.SetOccupied(did, req.Occupied)
+	s.applyOccupancyUpdate(did, req.Occupied, req.EntityID, req.EntityOccupied)
 	writeJSON(w, http.StatusOK, s.live.Snapshot(did))
 }
 
@@ -701,6 +789,18 @@ func (s *Server) handleSaveZone(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "refresh_error": err.Error()})
 		return
 	}
+	// If this edited detection zone is correlated to a HomeKit entity, notify HA so it can sync display name.
+	if !req.IsNew && req.Zone.RangeID > 0 && strings.TrimSpace(req.Zone.Name) != "" {
+		if linked := s.correlator.LinkedEntityFor(did, ds.Zones, req.Zone.RangeID); linked != "" {
+			s.broadcast(map[string]any{
+				"type":             "zone_renamed",
+				"did":              did,
+				"range_id":         req.Zone.RangeID,
+				"name":             req.Zone.Name,
+				"linked_entity_id": linked,
+			})
+		}
+	}
 	writeJSON(w, http.StatusOK, ds)
 }
 
@@ -742,6 +842,124 @@ func (s *Server) handleBackupZones(w http.ResponseWriter, r *http.Request) {
 	}
 	s.broadcast(map[string]any{"type": "device_updated", "device": s.deviceState(did)})
 	writeJSON(w, http.StatusOK, map[string]any{"backup": name, "zone_count": len(zones)})
+}
+
+func (s *Server) handleSetZoneLink(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	var req struct {
+		RangeID  int    `json:"range_id"`
+		EntityID string `json:"entity_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RangeID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid range_id is required"})
+		return
+	}
+	s.correlator.SetManualLink(did, req.RangeID, req.EntityID)
+	ds := s.deviceState(did)
+	s.broadcast(map[string]any{"type": "device_updated", "device": ds})
+	writeJSON(w, http.StatusOK, ds)
+}
+
+func (s *Server) handleSetIgnoredZones(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	var req struct {
+		IgnoredZones []string `json:"ignored_zones"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	clean := s.correlator.SetIgnoredZones(did, req.IgnoredZones)
+	s.live.SetIgnoredZones(did, clean)
+	ds := s.deviceState(did)
+	s.broadcast(map[string]any{"type": "device_updated", "device": ds})
+	writeJSON(w, http.StatusOK, ds)
+}
+
+func (s *Server) handleGetLearning(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	s.mu.RLock()
+	drv := s.drivers[did]
+	s.mu.RUnlock()
+	if drv == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown device"})
+		return
+	}
+	learner, ok := drv.(devices.Learner)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "driver does not implement learning"})
+		return
+	}
+	writeJSON(w, http.StatusOK, learner.Report(did))
+}
+
+func (s *Server) handleApplyLearning(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	s.mu.RLock()
+	drv := s.drivers[did]
+	s.mu.RUnlock()
+	if drv == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown device"})
+		return
+	}
+	learner, ok := drv.(devices.Learner)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "driver does not implement learning"})
+		return
+	}
+	var payload map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&payload)
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	if drv.Info().SupportsLiveTrack {
+		s.autoBackupZones(r.Context(), did, "pre_learning_apply")
+	}
+	if err := learner.ApplyLearned(r.Context(), s.cloud, did, payload); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, aqara.ErrAuth) {
+			status = http.StatusUnauthorized
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	ds, err := s.RefreshDevice(r.Context(), did)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "refresh_error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, ds)
+}
+
+func (s *Server) handleResetLearning(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	s.mu.RLock()
+	drv := s.drivers[did]
+	s.mu.RUnlock()
+	if drv == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown device"})
+		return
+	}
+	learner, ok := drv.(devices.Learner)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "driver does not implement learning"})
+		return
+	}
+	if err := learner.ResetLearned(did); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	ds := s.deviceState(did)
+	s.broadcast(map[string]any{"type": "device_updated", "device": ds})
+	writeJSON(w, http.StatusOK, ds)
+}
+
+func (s *Server) handleApplyDoors(w http.ResponseWriter, r *http.Request) {
+	s.handleApplyLearning(w, r)
+}
+
+func (s *Server) handleResetDoors(w http.ResponseWriter, r *http.Request) {
+	s.handleResetLearning(w, r)
 }
 
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
@@ -801,17 +1019,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		var cmd struct {
-			Type     string `json:"type"`
-			DID      string `json:"did"`
-			Occupied bool   `json:"occupied"`
+			Type           string `json:"type"`
+			DID            string `json:"did"`
+			Occupied       bool   `json:"occupied"`
+			EntityID       string `json:"entity_id"`
+			EntityOccupied *bool  `json:"entity_occupied"`
 		}
 		if json.Unmarshal([]byte(msg), &cmd) == nil && cmd.Type == "occupancy" && cmd.DID != "" {
-			s.mu.Lock()
-			if m, ok := s.devices[cmd.DID]; ok {
-				m.Occupied = cmd.Occupied
-			}
-			s.mu.Unlock()
-			s.live.SetOccupied(cmd.DID, cmd.Occupied)
+			s.applyOccupancyUpdate(cmd.DID, cmd.Occupied, cmd.EntityID, cmd.EntityOccupied)
 		}
 	}
 }

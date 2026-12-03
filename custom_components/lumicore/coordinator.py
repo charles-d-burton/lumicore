@@ -22,6 +22,7 @@ from .const import (
     CONF_DAEMON_URL,
     DEFAULT_SUPPORTED_MODELS,
     DOMAIN,
+    OPT_AUTO_SYNC_ZONE_NAMES,
     OPT_DWELL_DECREASE,
     OPT_DWELL_INCREASE,
     OPT_MIN_SEPARATION,
@@ -192,12 +193,30 @@ class LumiCoreCoordinator:
                 if area:
                     area_name = area.name
 
-            local_binary = [
-                ent.entity_id
+            local_ent_entries = [
+                ent
                 for ent in er.async_entries_for_device(ent_reg, device.id)
                 if ent.domain == "binary_sensor" and ent.disabled_by is None
             ]
+            local_binary = [ent.entity_id for ent in local_ent_entries]
             self._did_to_local_entities[did] = local_binary
+
+            local_entities_meta = []
+            for ent in local_ent_entries:
+                st_obj = self.hass.states.get(ent.entity_id)
+                friendly = (
+                    ent.name
+                    or (st_obj.attributes.get("friendly_name") if st_obj else None)
+                    or ent.original_name
+                    or ent.entity_id
+                )
+                local_entities_meta.append(
+                    {
+                        "entity_id": ent.entity_id,
+                        "name": str(friendly),
+                        "state": st_obj.state if st_obj is not None else "unknown",
+                    }
+                )
 
             devices_payload.append(
                 {
@@ -206,6 +225,7 @@ class LumiCoreCoordinator:
                     "name": device.name_by_user or device.name or f"Aqara {serial[-4:]}",
                     "area": area_name,
                     "occupied": self._is_did_occupied(did),
+                    "local_entities": local_entities_meta,
                 }
             )
             if local_binary:
@@ -239,22 +259,48 @@ class LumiCoreCoordinator:
 
     def _make_occupancy_handler(self, did: str):
         @callback
-        def _handle(_event: Event) -> None:
+        def _handle(event: Event) -> None:
+            ent_id = str(event.data.get("entity_id") or "")
+            new_state = event.data.get("new_state")
+            ent_occ = (
+                (new_state.state == STATE_ON) if new_state is not None else None
+            )
             self.hass.async_create_task(
-                self._async_push_occupancy(did, self._is_did_occupied(did))
+                self._async_push_occupancy(
+                    did, self._is_did_occupied(did), ent_id, ent_occ
+                )
             )
 
         return _handle
 
-    async def _async_push_occupancy(self, did: str, occupied: bool) -> None:
+    async def _async_push_occupancy(
+        self,
+        did: str,
+        occupied: bool,
+        entity_id: str = "",
+        entity_occupied: bool | None = None,
+    ) -> None:
+        msg: dict[str, Any] = {
+            "type": "occupancy",
+            "did": did,
+            "occupied": occupied,
+        }
+        if entity_id:
+            msg["entity_id"] = entity_id
+            if entity_occupied is not None:
+                msg["entity_occupied"] = entity_occupied
+
         if self._ws is not None and not self._ws.closed:
             try:
-                await self._ws.send_json({"type": "occupancy", "did": did, "occupied": occupied})
+                await self._ws.send_json(msg)
                 return
             except Exception:  # noqa: BLE001
                 pass
         try:
-            await self.async_request("POST", f"/api/v1/devices/{did}/occupancy", {"occupied": occupied})
+            body = {k: v for k, v in msg.items() if k != "type"}
+            await self.async_request(
+                "POST", f"/api/v1/devices/{did}/occupancy", body
+            )
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Failed to push occupancy for %s: %s", did, err)
 
@@ -325,6 +371,27 @@ class LumiCoreCoordinator:
                     async_dispatcher_send(self.hass, signal_devices_changed(self.entry.entry_id))
                 self._check_reauth()
                 async_dispatcher_send(self.hass, signal_updated(self.entry.entry_id))
+        elif msg_type == "zone_renamed":
+            self._handle_zone_renamed(msg)
+
+    @callback
+    def _handle_zone_renamed(self, msg: dict[str, Any]) -> None:
+        """Optionally sync correlated HomeKit entity display names when a zone is renamed in Studio."""
+        if not self.entry.options.get(OPT_AUTO_SYNC_ZONE_NAMES, True):
+            return
+        linked_id = str(msg.get("linked_entity_id") or "").strip()
+        new_name = str(msg.get("name") or "").strip()
+        if not linked_id or not new_name:
+            return
+        ent_reg = er.async_get(self.hass)
+        if ent_reg.async_get(linked_id) is None:
+            return
+        _LOGGER.info(
+            "Syncing correlated HomeKit entity %s display name to %r",
+            linked_id,
+            new_name,
+        )
+        ent_reg.async_update_entity(linked_id, name=new_name)
 
     def _check_reauth(self) -> None:
         if self.hub.get("session", {}).get("signed_in", False):

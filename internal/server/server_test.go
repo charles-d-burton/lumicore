@@ -183,6 +183,65 @@ func TestServerDriversAuthCommandsAndWebSocket(t *testing.T) {
 	}
 	resp.Body.Close()
 
+	// 5b. Pin zone link and set ignored zones
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/zone-links", map[string]any{
+		"range_id":  1,
+		"entity_id": "binary_sensor.fp2_desk",
+	})
+	var dsLink server.DeviceState
+	_ = json.NewDecoder(resp.Body).Decode(&dsLink)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(dsLink.ZoneLinks) != 1 || dsLink.ZoneLinks[0].EntityID != "binary_sensor.fp2_desk" {
+		t.Fatalf("zone-links failed: status=%d links=%+v", resp.StatusCode, dsLink.ZoneLinks)
+	}
+
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/ignored-zones", map[string]any{
+		"ignored_zones": []string{"Cat Desk"},
+	})
+	var dsIgn server.DeviceState
+	_ = json.NewDecoder(resp.Body).Decode(&dsIgn)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(dsIgn.IgnoredZones) != 1 || dsIgn.IgnoredZones[0] != "Cat Desk" {
+		t.Fatalf("ignored-zones failed: status=%d ignored=%+v", resp.StatusCode, dsIgn.IgnoredZones)
+	}
+
+	// 5c. Apply discovered door blocks as Entrance/Exit zone and reset door heatmap
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/doors/apply", map[string]any{
+		"blocks": []int{17, 18, 33, 34},
+		"name":   "Bedroom Door",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("doors/apply failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/doors/reset", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("doors/reset failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 5d. Generic pluggable Learner endpoints
+	resp = authedReq(http.MethodGet, "/api/v1/devices/"+did+"/learning", nil)
+	var learnRep devices.LearningReport
+	_ = json.NewDecoder(resp.Body).Decode(&learnRep)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || learnRep.Kind != "doorways" {
+		t.Fatalf("GET /learning failed: status=%d rep=%+v", resp.StatusCode, learnRep)
+	}
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/learning/apply", map[string]any{
+		"blocks": []int{17, 18},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /learning/apply failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/learning/reset", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /learning/reset failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
 	// 6. Update config via /api/v1/config
 	gated := false
 	resp = authedReq(http.MethodPost, "/api/v1/config", map[string]any{"occupancy_gated": gated})

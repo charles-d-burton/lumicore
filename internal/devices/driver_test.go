@@ -151,4 +151,24 @@ func TestFP2DriverRefreshAndCommands(t *testing.T) {
 	if len(writes) != 4 {
 		t.Fatalf("expected 4 Aqara res/write calls, got %d", len(writes))
 	}
+
+	// Verify FP2 implements the pluggable devices.Learner interface
+	var learner devices.Learner = drv
+	if learner.LearningKind() != "doorways" {
+		t.Fatalf("expected LearningKind=doorways, got %q", learner.LearningKind())
+	}
+	t0 := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	learner.Observe(did, t0, fp2.DoorObservation{Targets: []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 5.5, Row: 5.5}}})
+	learner.Observe(did, t0.Add(3*time.Second), fp2.DoorObservation{Targets: []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 1.5, Row: 1.5}}})
+	learner.Observe(did, t0.Add(6*time.Second), fp2.DoorObservation{Flush: true})
+	rep := learner.Report(did)
+	if rep.Kind != "doorways" || rep.TotalEvents != 1 {
+		t.Fatalf("unexpected learner report: %+v", rep)
+	}
+	if err := learner.ResetLearned(did); err != nil {
+		t.Fatalf("ResetLearned failed: %v", err)
+	}
+	if rep := learner.Report(did); rep.TotalEvents != 0 {
+		t.Fatalf("expected 0 events after ResetLearned, got %+v", rep)
+	}
 }

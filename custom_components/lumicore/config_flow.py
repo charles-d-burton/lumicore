@@ -37,6 +37,7 @@ from .const import (
     DEFAULT_COUNTRY,
     DEFAULT_DAEMON_URL,
     DOMAIN,
+    OPT_AUTO_SYNC_ZONE_NAMES,
     OPT_DWELL_DECREASE,
     OPT_DWELL_INCREASE,
     OPT_MIN_SEPARATION,
@@ -323,6 +324,7 @@ class LumiCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 OPT_DWELL_INCREASE: 3,
                 OPT_DWELL_DECREASE: 8,
                 OPT_STALE_TIMEOUT: 15,
+                OPT_AUTO_SYNC_ZONE_NAMES: True,
             },
         )
 
@@ -385,6 +387,10 @@ class LumiCoreOptionsFlow(config_entries.OptionsFlow):
                         min=5, max=120, step=1, mode=NumberSelectorMode.BOX
                     )
                 ),
+                vol.Required(
+                    OPT_AUTO_SYNC_ZONE_NAMES,
+                    default=opts.get(OPT_AUTO_SYNC_ZONE_NAMES, True),
+                ): BooleanSelector(),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)

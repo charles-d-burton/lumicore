@@ -32,6 +32,7 @@ OPT_MIN_SEPARATION = "min_separation_blocks"
 OPT_DWELL_INCREASE = "dwell_increase_sec"
 OPT_DWELL_DECREASE = "dwell_decrease_sec"
 OPT_STALE_TIMEOUT = "stale_timeout_sec"
+OPT_AUTO_SYNC_ZONE_NAMES = "auto_sync_zone_names"
 
 DEFAULT_DAEMON_URL = f"http://{ADDON_SLUG.replace('_', '-')}:{ADDON_PORT}"
 DEFAULT_COUNTRY = "US"

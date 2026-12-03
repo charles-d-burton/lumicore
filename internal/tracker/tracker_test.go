@@ -256,3 +256,140 @@ func TestLiveTrackerEndToEndPushSocket(t *testing.T) {
 		t.Fatalf("expected subscribe=%v and integer heartbeat=%v", sawSubscribe.Load(), sawHeartbeatInt.Load())
 	}
 }
+
+func TestZoneCorrelatorAndIgnoredZones(t *testing.T) {
+	did := "lumi1.54ef44a1b2c3"
+	zones := []aqara.Zone{
+		{DeviceID: did, RangeID: 1, Name: "LivingArea", RegionType: aqara.RegionDetection, BlockList: []int{aqara.BlockID(2, 2)}, Sensitivity: 2},
+		{DeviceID: did, RangeID: 2, Name: "Cat Desk", RegionType: aqara.RegionDetection, BlockList: []int{aqara.BlockID(6, 6)}, Sensitivity: 2},
+	}
+
+	// 1. IgnoredZones excludes Cat Desk from PeopleCount while keeping ActiveRangeIDs for correlation
+	f := tracker.NewPersonFilter(tracker.FilterConfig{
+		MinSeparationBlocks: 2.0,
+		DwellIncrease:       1 * time.Second,
+		DwellDecrease:       1 * time.Second,
+		StaleTimeout:        10 * time.Second,
+	})
+	f.SetZones(zones)
+	f.SetIgnoredZones([]string{"Cat Desk"})
+
+	t0 := time.Date(2026, 12, 3, 14, 0, 0, 0, time.UTC)
+	catFrame := []aqara.RawTarget{
+		{ID: 1, TargetType: aqara.TargetPerson, Col: 6.5, Row: 6.5},
+	}
+	f.Ingest(t0, catFrame)
+	f.Ingest(t0.Add(2*time.Second), catFrame)
+	if snap := f.Snapshot(did, tracker.StatusLive, true, true); snap.PeopleCount != 0 {
+		t.Fatalf("expected Cat Desk target to be ignored (PeopleCount=0), got %d", snap.PeopleCount)
+	}
+	if rids := f.ActiveRangeIDs(t0.Add(2 * time.Second)); len(rids) != 1 || rids[0] != 2 {
+		t.Fatalf("expected ActiveRangeIDs=[2] even for ignored zone, got %v", rids)
+	}
+
+	// 2. Correlator learns Sitting Area <-> LivingArea via co-occurrence, Cat Desk via name match, and persists
+	corrPath := filepath.Join(t.TempDir(), "correlations.json")
+	zc := tracker.NewZoneCorrelator(corrPath)
+	zc.SetLocalEntities(did, []tracker.LocalEntity{
+		{EntityID: "binary_sensor.fp2_living_room", Name: "Living Room Presence"},
+		{EntityID: "binary_sensor.fp2_sitting_area", Name: "Sitting Area"},
+		{EntityID: "binary_sensor.fp2_cat_desk", Name: "Cat Desk"},
+	})
+	// Observe Sitting Area turning ON while radar target is in RangeID 1 (LivingArea)
+	zc.ObserveLocalOn(did, "binary_sensor.fp2_sitting_area", []int{1})
+	zc.SetIgnoredZones(did, []string{"Cat Desk"})
+
+	links := zc.Resolve(did, zones)
+	if len(links) != 2 {
+		t.Fatalf("expected 2 resolved zone links, got %+v", links)
+	}
+	if links[0].RangeID != 1 || links[0].EntityID != "binary_sensor.fp2_sitting_area" || links[0].Source != "cooccurrence" {
+		t.Fatalf("expected cooccurrence link for LivingArea, got %+v", links[0])
+	}
+	if links[1].RangeID != 2 || links[1].EntityID != "binary_sensor.fp2_cat_desk" || links[1].Source != "name_match" {
+		t.Fatalf("expected name_match link for Cat Desk, got %+v", links[1])
+	}
+
+	// Reload from disk and confirm persistence
+	zc2 := tracker.NewZoneCorrelator(corrPath)
+	zc2.SetLocalEntities(did, zc.LocalEntities(did))
+	if got := zc2.IgnoredZones(did); len(got) != 1 || got[0] != "Cat Desk" {
+		t.Fatalf("expected persisted ignored zones [Cat Desk], got %v", got)
+	}
+	if eid := zc2.LinkedEntityFor(did, zones, 1); eid != "binary_sensor.fp2_sitting_area" {
+		t.Fatalf("expected persisted link to binary_sensor.fp2_sitting_area, got %q", eid)
+	}
+}
+
+func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
+	bedDID := "lumi1.aaaaaaaaaaaa"
+	kitDID := "lumi1.bbbbbbbbbbbb"
+	doorPath := filepath.Join(t.TempDir(), "doors.json")
+	dl := tracker.NewDoorLearner(doorPath)
+	dl.SetRoomName(bedDID, "Bedroom")
+	dl.SetRoomName(kitDID, "Kitchen")
+
+	t0 := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+
+	// 1. Static ghost (0 travel) must NOT pollute the door heatmap
+	dl.ObserveFrame(bedDID, t0, []aqara.RawTarget{{ID: 9, TargetType: 0, Col: 8.5, Row: 8.5}}, nil)
+	dl.ObserveFrame(bedDID, t0.Add(3*time.Second), []aqara.RawTarget{{ID: 9, TargetType: 0, Col: 8.6, Row: 8.5}}, nil)
+	dl.ObserveFrame(bedDID, t0.Add(6*time.Second), nil, nil)
+	if rep := dl.Snapshot(bedDID); rep.TotalEvents != 0 {
+		t.Fatalf("static ghost should be ignored, got %+v", rep)
+	}
+
+	// 2. Two real walks exiting Bedroom at doorway (col=1, row=2) -> entering Kitchen at doorway (col=14, row=3)
+	for i := 0; i < 2; i++ {
+		base := t0.Add(time.Duration(10+i*20) * time.Second)
+		// Walk from inside Bedroom (6.5, 6.5) to Bedroom door (1.5, 2.5), then exit
+		dl.ObserveFrame(bedDID, base, []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
+		dl.ObserveFrame(bedDID, base.Add(3*time.Second), []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 1.5, Row: 2.5}}, nil)
+		dl.ObserveFrame(bedDID, base.Add(6*time.Second), nil, nil) // finalizes exit at Bedroom door (1,2)
+		// 2s later, enter Kitchen at Kitchen door (14.5, 3.5) and walk inward (8.5, 8.5)
+		dl.ObserveFrame(kitDID, base.Add(8*time.Second), []aqara.RawTarget{{ID: 10 + i, TargetType: 0, Col: 14.5, Row: 3.5}}, nil)
+		dl.ObserveFrame(kitDID, base.Add(11*time.Second), []aqara.RawTarget{{ID: 10 + i, TargetType: 0, Col: 8.5, Row: 8.5}}, nil)
+		dl.FlushDevice(kitDID, base.Add(12*time.Second), nil)
+	}
+
+	bedRep := dl.Snapshot(bedDID)
+	if bedRep.TotalEvents != 2 || len(bedRep.SuggestedDoors) == 0 {
+		t.Fatalf("expected Bedroom doorway to be suggested, got %+v", bedRep)
+	}
+	doorBlock := aqara.BlockID(2, 1)
+	if bedRep.Heatmap[doorBlock] < 4 {
+		t.Fatalf("expected high doorway score at block %d, got heatmap=%v", doorBlock, bedRep.Heatmap)
+	}
+	foundKitchenPortal := false
+	for _, sd := range bedRep.SuggestedDoors {
+		for _, r := range sd.ConnectedRooms {
+			if r == "Kitchen" {
+				foundKitchenPortal = true
+			}
+		}
+	}
+	if !foundKitchenPortal {
+		t.Fatalf("expected Bedroom door to detect Kitchen portal, got %+v", bedRep.SuggestedDoors)
+	}
+
+	// 3. Reload from disk and verify persistence
+	dl2 := tracker.NewDoorLearner(doorPath)
+	if rep2 := dl2.Snapshot(bedDID); rep2.TotalEvents != 2 || len(rep2.SuggestedDoors) == 0 {
+		t.Fatalf("expected persisted doors after reload, got %+v", rep2)
+	}
+
+	// 4. Door-aware fastExit drops count in DwellDecrease/4 (2s instead of 8s)
+	f := tracker.NewPersonFilter(tracker.FilterConfig{
+		MinSeparationBlocks: 2.0,
+		DwellIncrease:       3 * time.Second,
+		DwellDecrease:       8 * time.Second,
+		StaleTimeout:        20 * time.Second,
+	})
+	f.Ingest(t0, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 5.5, Row: 5.5}})
+	f.Ingest(t0.Add(2*time.Second), []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 5.5, Row: 5.5}})
+	f.IngestWithDoor(t0.Add(3*time.Second), nil, true)
+	f.IngestWithDoor(t0.Add(5*time.Second), nil, true) // 2s elapsed == DwellDecrease/4
+	if snap := f.Snapshot(bedDID, tracker.StatusLive, true, true); snap.PeopleCount != 0 {
+		t.Fatalf("expected fastExit to clear PeopleCount in 2s, got %d", snap.PeopleCount)
+	}
+}

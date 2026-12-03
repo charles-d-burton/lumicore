@@ -1,134 +1,85 @@
 # LumiCore
 
-**Extensible, cross-platform Aqara platform sidecar (pure Go) + Home Assistant Marketplace integration.**
-
-LumiCore augments your **local** HomeKit / Matter / Zigbee Aqara integrations with cloud-only capabilities that Aqara does not expose locally — starting with **Aqara Presence Sensor FP2** multi-person room counting, radar target filtering, zone backups, and cloud settings — built on a pluggable Go `DeviceDriver` architecture so contributors can add new Aqara products via PR with **zero Python changes**.
+**Extensible Aqara companion platform for Home Assistant — unlocks cloud-only capabilities like FP2 multi-person room counting, interactive 16×20 zone editing, HomeKit zone auto-correlation, and automatic doorway discovery while keeping your local HomeKit/Matter sensors completely untouched.**
 
 ---
 
-## Architecture
+## How LumiCore Works
 
-```
-Local HomeKit / Matter / Zigbee (instant, 100% local presence & zones)
-                         │
-                         ▼ (occupancy state stream)
-┌──────────────────────────────────────────────────────────────────────┐
-│  LumiCore Go Daemon (pure Go stdlib, CGO_ENABLED=0, ~7 MB binary)    │
-│  • Pluggable DeviceDriver Registry (FP2 built-in; PRs welcome!)      │
-│  • Occupancy-gated Aqara Cloud leases + rate-limit circuit breaker   │
-│  • Spatial/temporal multi-person filter (fixes FP2 split-dot ghosts) │
-│  • Single-flight atomic 0600 session store + optional MQTT Discovery │
-│  • Local HTTP REST + WebSocket API (:8765)                           │
-└──────────────────────────┬───────────────────────────────────────────┘
-                           │ WS push + declarative EntitySpecs
-                           ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│  Home Assistant Marketplace Integration (custom_components/lumicore) │
-│  • Reads supported models & EntitySpecs dynamically from Go daemon   │
-│  • Auto-discovers matching local Aqara devices in HA Device Registry │
-│  • Creates companion entities (People Count, Multiple People, etc.)  │
-│  • Degrades cleanly to `unavailable` on cloud loss (Bayesian-safe)   │
-└──────────────────────────────────────────────────────────────────────┘
-```
+LumiCore runs as a tiny, zero-dependency Go container managed automatically alongside Home Assistant, paired with a thin Home Assistant Marketplace integration:
+
+- **Your local sensors stay 100% local:** HomeKit, Matter, and Zigbee remain your instant primary presence sensors. LumiCore augments them with companion entities (`People Count`, `Multiple People`, `Cloud Status`, FP2 tuning controls, zone backups) rather than replacing them.
+- **Built-in Web Studio (`Open Web UI` / Sidebar):** Paint and edit FP2 16×20 zones directly in Home Assistant with automatic pre-save backups, watch live radar targets, link zones to HomeKit entities, ignore pet zones, and view learned doorways.
+- **Extensible by design:** New Aqara products plug in via Go's `devices.Driver` (and optional `devices.Learner`) interfaces — Home Assistant discovers new models and entities dynamically without Python changes.
 
 ---
 
-## Why LumiCore? (Solving the 3 Hard Problems)
+## Protecting Your Aqara Account from Rate Limits & Cloud Bans
 
-1. **No 24/7 Cloud Hammering or Rate-Limit Bans:**
-   LumiCore streams Aqara's live radar push WebSocket (`rid 4.22.700` + 60s `4.22.85` heartbeat) **only while your local HomeKit/Matter sensor says the room is occupied** (plus a configurable 45s cooldown), or while an explicit viewer lease is active. If Aqara returns HTTP 429 or repeated errors, a per-device circuit breaker backs off automatically (60s → 10m).
-2. **Accurate Multi-Person Counting (Not Raw Radar Noise):**
-   Raw FP2 targets suffer from split-dot reflections, edge ghosts, and interference zones. LumiCore masks interference/edge blocks using your FP2's real 16×20 zone map, clusters targets closer than `2.0` blocks (1.0 m) into one person, and applies asymmetric dwell hysteresis (`+3s` to increase, `-8s` to decrease) + stale-target expiration (`15s`).
-3. **Graceful Degradation & Safe Auth:**
-   Your local HomeKit integration stays untouched and instant. If Aqara's cloud session expires or drops, LumiCore uses a single-flight atomic `0600` token refresh (retry once on error `108`, then stop hammering), triggers HA's native **Reauth** flow, and marks cloud-dependent entities **`unavailable`** (never fake `0` or `off`) so downstream Bayesian helpers and automations never mis-trigger.
+Aqara's cloud API is **not** designed for continuous 24/7 polling or open push sockets on idle rooms. LumiCore enforces multiple safeguards so it stays polite and reliable:
 
----
-
-## Supported Aqara Devices
-
-| Driver | Models | Capabilities |
-|---|---|---|
-| `fp2` | `PS-S02D`, `PS-S02E`, `PS-T02E` | Filtered `People Count`, `Raw Target Count`, `Multiple People` binary sensor, `Cloud Status`, `Sensitivity` / `Approach Distance` / `AI Person Detection` controls, `Start AI Learning`, `Backup Zones` (16×20 map) |
-
-Want to add another Aqara product (FP1E, U200, G4, M3, etc.)? See [CONTRIBUTING.md](CONTRIBUTING.md) — adding a new Go driver automatically exposes its entities in Home Assistant without touching Python.
+1. **Occupancy-Gated Cloud Streaming (ON by default):**
+   LumiCore watches your **local** HomeKit/Matter presence sensors and **only** subscribes to Aqara's live radar push stream (`rid 4.22.700` + 60s heartbeat) while a room is actually occupied — plus a 45-second cooldown after it clears. When a room is empty, LumiCore unsubscribes and closes the cloud socket (`Cloud Status: idle`).
+2. **Scoped Viewer Leases in LumiCore Studio:**
+   Clicking **Stream Live Radar** in the Web UI acquires a temporary 75-second viewer lease so you can see live dots even in an empty room while editing zones — and automatically releases the lease the moment you switch rooms or close the browser tab.
+3. **Automatic Circuit Breaker & Exponential Backoff:**
+   If Aqara returns rate-limit errors or repeated transport failures, a circuit breaker pauses cloud requests automatically with jittered exponential backoff instead of hammering the API.
+4. **Single-Flight Token Refresh (No Auth Loops):**
+   Aqara immediately revokes old tokens on refresh. LumiCore serializes refreshes under a lock, saves session tokens atomically with `0600` permissions, preserves `PhoneId`, retries expired-token code `108` **at most once**, and triggers Home Assistant's native **Reauth** flow if credentials expire.
+5. **Graceful `unavailable` Degradation (Bayesian-Safe):**
+   If Aqara Cloud is offline or logged out, cloud-dependent sensors transition to **`unavailable`** (never fake `0` or `off`), so Home Assistant's Bayesian helpers and automations safely ignore them and fall back to your local sensors.
 
 ---
 
-## Installation
+## Key Features & How to Use Them
 
-### Home Assistant OS / Supervised (Recommended — Automatic Container Setup)
+### 1. Filtered Multi-Person Counting (Fixing Raw FP2 Ghosts)
+Raw FP2 radar often splits one sitting person into two targets or picks up fans, curtains, and pets. LumiCore cleans the stream before publishing `People Count` and `Multiple People`:
+- **Zone Masking:** Automatically masks targets inside Aqara **Interference** and **Edge** zones using your FP2's real 16×20 map.
+- **Ignored Zones (Pet / Fan Protection):** Mark any detection zone (such as `Cat Desk`) as **Ignore for People Count** in LumiCore Studio. Your local HomeKit sensor for that zone keeps working for pet automations, while LumiCore excludes targets there from `People Count` and `Total People Count`.
+- **Spatial Clustering:** Merges split-dot targets closer than `min_separation_blocks` (default `2.0` blocks ≈ 1.0 m) into a single person.
+- **Asymmetric Dwell & Door-Aware Fast Exit:** Requires sustained dwell before increasing/decreasing counts to eliminate flicker — and shortens decrease dwell automatically when a person walks out through a known or discovered doorway.
 
-Just like Music Assistant or Matter Server, the LumiCore Marketplace integration automatically installs, configures (`Start on boot` + `Watchdog`), and starts the lightweight multi-arch Go container (`ghcr.io/charles-d-burton/lumicore`) via Home Assistant Supervisor — no manual daemon startup required.
+Tune all filter parameters anytime under **Settings → Devices & Services → LumiCore → Configure**.
 
-1. In Home Assistant, open **Settings → Marketplace** (or **HACS → Integrations**).
-2. Add `https://github.com/charles-d-burton/lumicore` as a custom repository (category: **Integration**) and install **LumiCore**.
-3. Restart Home Assistant.
-4. Go to **Settings → Devices & Services → Add Integration → LumiCore**:
-   - Leave **Use the official LumiCore App** checked and click **Submit** — Home Assistant Supervisor automatically pulls and starts the prebuilt LumiCore container.
-   - Sign into Aqara Cloud once (your password is sent directly to Aqara Cloud via LumiCore and never stored in Home Assistant).
-5. LumiCore automatically matches your existing HomeKit/Matter Aqara devices by serial number and model, streams local occupancy to gate cloud leases, and creates companion entities.
+### 2. LumiCore Studio (16×20 Zone Editor)
+Open **Settings → Apps → LumiCore → Open Web UI** (or enable **Show in sidebar**):
+- Select any FP2 sensor to view its live 16×20 grid, zones, and settings (`Sensitivity`, `Approach Distance`, `AI Person Detection`, `AI Learning`, `Backup Zones`).
+- Click any zone (or **+ New Zone**) to **click and drag** on the grid to paint or erase cells. LumiCore automatically saves a timestamped JSON backup before every zone edit or deletion.
 
-### Docker / External Host (Optional)
+### 3. HomeKit ↔ Aqara Zone Auto-Correlation
+HomeKit exposes FP2 zones as generic occupancy sensors without Aqara's zone names. LumiCore automatically correlates them over time:
+- Every time a local HomeKit zone sensor turns `on` while LumiCore detects a radar target in an Aqara zone, LumiCore scores the match (plus name matching and manual overrides in Studio).
+- Once linked, renaming a zone in **LumiCore Studio** can automatically update the correlated HomeKit entity's **display name** in Home Assistant — **without changing its `entity_id`**, so none of your automations break.
 
-If you run Home Assistant Container/Core without Supervisor, run the prebuilt multi-arch container or native Go binary anywhere on your network and uncheck **Use the official LumiCore App** during setup:
-
-```bash
-docker run -d --name lumicore --restart unless-stopped \
-  -p 8765:8765 -v lumicore-data:/data \
-  ghcr.io/charles-d-burton/lumicore:latest
-```
-
-Or build a cross-platform binary directly (`linux/darwin/windows × amd64/arm64`):
-
-```bash
-make build              # Native binary -> ./bin/lumicore
-make dist               # All 6 targets
-./bin/lumicore drivers  # List registered Aqara device drivers
-./bin/lumicore serve --listen 0.0.0.0:8765 --state-dir ~/.lumicore
-```
+### 4. Auto-Door Discovery & Cross-Room Portals
+LumiCore watches real walking tracks (ignoring stationary reflections and ignored pet zones) to learn where your doorways are:
+- Tracks where walks consistently **begin** (entries) and **end** (exits), and boosts confidence whenever a track exits one FP2 and enters another room's FP2 within a few seconds (**cross-room handoff portals**).
+- Toggle **Door Heatmap** in LumiCore Studio to visualize learned doorways on the 16×20 grid and click **Apply** to write them directly as Aqara **Entrance/Exit** zones (`regionType: 2`).
 
 ---
 
-## Wiring into a Home Assistant Bayesian Sensor
+## Getting Started in Home Assistant
 
-LumiCore exposes a whole-home `binary_sensor.lumicore_multiple_people_detected` and per-room `binary_sensor.<room>_lumicore_multiple_people`. Because these transition to **`unavailable`** whenever Aqara Cloud is disconnected, Home Assistant's built-in **Bayesian** helper automatically ignores them during outages and falls back to your local sensors:
+1. Install **LumiCore** via **Settings → Marketplace** (or **HACS → Integrations**) by adding `https://github.com/charles-d-burton/lumicore` as an Integration repository, then restart Home Assistant.
+2. Go to **Settings → Devices & Services → + Add Integration → LumiCore**:
+   - Keep **Use the official LumiCore App** checked — Supervisor installs, enables **Start on boot**, **Watchdog**, and **Auto update**, and starts the background container automatically.
+   - Sign into your Aqara Cloud account once (your password is sent directly to Aqara Cloud and is never saved in Home Assistant).
+3. LumiCore automatically discovers your existing HomeKit/Matter Aqara sensors and creates companion entities.
+   - Future Marketplace updates automatically update the background App container on restart; with **Auto update** enabled on the App, Go/UI updates apply automatically in the background.
 
-```yaml
-# Example observation in your Multiple People Home Bayesian helper
-- platform: state
-  entity_id: binary_sensor.lumicore_multiple_people_detected
-  to_state: "on"
-  prob_given_true: 0.75
-  prob_given_false: 0.05
-```
-
----
-
-## Optional: Standalone MQTT Discovery Mode
-
-Run LumiCore completely headless with any MQTT broker (including Mosquitto):
-
-```bash
-./bin/lumicore serve \
-  --listen 127.0.0.1:8765 \
-  --mqtt-host 192.168.1.10 \
-  --mqtt-port 1883 \
-  --mqtt-user homeassistant \
-  --mqtt-pass secret
-```
-
-LumiCore publishes HA MQTT Discovery configs with a Last Will (`lumicore/status` → `offline`) so entities go `unavailable` cleanly if the daemon stops.
+### Using with Home Assistant's Bayesian Helper
+For rock-solid "multiple people home" detection, add `binary_sensor.lumicore_multiple_people_detected` and your per-room `binary_sensor.<room>_lumicore_multiple_people` entities as **State** (`on`) observations inside a Home Assistant **Bayesian** helper (**Settings → Devices & Services → Helpers → Bayesian**). Because they go `unavailable` during cloud outages, the Bayesian helper seamlessly falls back to your local sensors.
 
 ---
 
-## Development & Testing
+## Supported Devices & Extending LumiCore
 
-```bash
-go vet ./...
-go test -race -v ./...
-make dist
-python3 -m py_compile custom_components/lumicore/*.py
-```
+| Driver | Models | Capabilities | Learning |
+|---|---|---|---|
+| `fp2` | `PS-S02D`, `PS-S02E`, `PS-T02E` | Filtered `People Count`, `Multiple People`, `Cloud Status`, 16×20 Zone Studio, Sensitivity / Approach / AI controls, Zone Backups, HomeKit Zone Correlation | `doorways` (Birth/Death Heatmap & Cross-Room Portals) |
+
+Want to add support for another Aqara product (FP1E, U200, G4, P2, M3, etc.) or add a custom behavioral learner for a sensor? See [CONTRIBUTING.md](CONTRIBUTING.md) — drivers implement `devices.Driver` and optionally `devices.Learner` in pure Go with zero Python changes required.
 
 ---
 

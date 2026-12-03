@@ -55,7 +55,8 @@
           "min_separation_blocks": "Minimum person separation (FP2 grid blocks, 1 block = 0.5m)",
           "dwell_increase_sec": "Dwell time before increasing people count (seconds)",
           "dwell_decrease_sec": "Dwell time before decreasing people count (seconds)",
-          "stale_timeout_sec": "Drop stale radar targets after (seconds)"
+          "stale_timeout_sec": "Drop stale radar targets after (seconds)",
+          "auto_sync_zone_names": "Auto-sync correlated HomeKit entity display names when renaming zones in Studio"
         }
       }
     }

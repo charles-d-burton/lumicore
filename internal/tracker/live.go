@@ -38,6 +38,7 @@ type EventCallback func(snap RoomSnapshot)
 type LiveTracker struct {
 	cloud       *aqara.Client
 	leases      *LeaseManager
+	doors       *DoorLearner
 	log         *slog.Logger
 	clock       func() time.Time
 	dial        WSConnector
@@ -57,6 +58,12 @@ type LiveTracker struct {
 }
 
 type LiveOption func(*LiveTracker)
+
+func WithDoorLearner(dl *DoorLearner) LiveOption {
+	return func(t *LiveTracker) {
+		t.doors = dl
+	}
+}
 
 func WithPeriods(resub, hb, tick time.Duration) LiveOption {
 	return func(t *LiveTracker) {
@@ -120,6 +127,24 @@ func (t *LiveTracker) SetZones(did string, zones []aqara.Zone) {
 	f.SetZones(zones)
 }
 
+func (t *LiveTracker) SetIgnoredZones(did string, names []string) {
+	t.EnsureDevice(did)
+	t.mu.Lock()
+	f := t.filters[did]
+	t.mu.Unlock()
+	f.SetIgnoredZones(names)
+}
+
+func (t *LiveTracker) ActiveRangeIDs(did string) []int {
+	t.mu.Lock()
+	f := t.filters[did]
+	t.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	return f.ActiveRangeIDs(t.clock())
+}
+
 func (t *LiveTracker) UpdateFilterConfig(cfg FilterConfig) {
 	t.mu.Lock()
 	t.filterCfg = cfg
@@ -136,6 +161,9 @@ func (t *LiveTracker) SetOccupied(did string, occupied bool) {
 		t.mu.Lock()
 		f := t.filters[did]
 		t.mu.Unlock()
+		if t.doors != nil && f != nil {
+			t.doors.FlushDevice(did, t.clock(), f.EntranceBlocks())
+		}
 		f.Reset()
 		t.emitSnapshot(did)
 	}
@@ -453,7 +481,13 @@ func (t *LiveTracker) handleFrame(did string, targets []aqara.RawTarget) {
 	if !ok {
 		return
 	}
-	if f.Ingest(t.clock(), targets) || !wasLive {
+	now := t.clock()
+	fastExit := false
+	if t.doors != nil {
+		valid := f.FilterValidTargets(targets)
+		fastExit = t.doors.ObserveFrame(did, now, valid, f.EntranceBlocks())
+	}
+	if f.IngestWithDoor(now, targets, fastExit) || !wasLive {
 		t.emitSnapshot(did)
 	}
 }

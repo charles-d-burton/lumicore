@@ -3,9 +3,14 @@ package fp2
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/charles-d-burton/lumicore/internal/aqara"
 	"github.com/charles-d-burton/lumicore/internal/devices"
+	"github.com/charles-d-burton/lumicore/internal/tracker"
 )
 
 var (
@@ -16,12 +21,48 @@ var (
 	codeToApproach = map[string]string{"0": "Far", "1": "Middle", "2": "Close"}
 )
 
-// Driver implements the LumiCore device plugin for Aqara Presence Sensor FP2
-// (PS-S02D, PS-S02E, PS-T02E).
-type Driver struct{}
+// DoorObservation is the event payload accepted by Driver.Observe for doorway learning.
+type DoorObservation struct {
+	Targets        []aqara.RawTarget
+	EntranceBlocks map[int]struct{}
+	Flush          bool
+}
 
-// New returns the FP2 device driver.
-func New() *Driver { return &Driver{} }
+// Driver implements devices.Driver and the optional devices.Learner interface for
+// Aqara Presence Sensor FP2 (PS-S02D, PS-S02E, PS-T02E).
+type Driver struct {
+	mu    sync.RWMutex
+	doors *tracker.DoorLearner
+}
+
+// Compile-time check that FP2 Driver implements both devices.Driver and devices.Learner.
+var (
+	_ devices.Driver  = (*Driver)(nil)
+	_ devices.Learner = (*Driver)(nil)
+)
+
+// New returns an FP2 device driver with an in-memory DoorLearner (attach a persistent
+// DoorLearner via AttachDoorLearner when wired into Server).
+func New() *Driver {
+	return &Driver{doors: tracker.NewDoorLearner("")}
+}
+
+// AttachDoorLearner binds a persistent tracker.DoorLearner to this FP2 driver.
+func (d *Driver) AttachDoorLearner(dl *tracker.DoorLearner) {
+	if dl == nil {
+		return
+	}
+	d.mu.Lock()
+	d.doors = dl
+	d.mu.Unlock()
+}
+
+func (d *Driver) doorLearner() *tracker.DoorLearner {
+	d.mu.RLock()
+	dl := d.doors
+	d.mu.RUnlock()
+	return dl
+}
 
 // Info describes the FP2 models and Home Assistant entities exposed by this driver.
 func (d *Driver) Info() devices.DriverInfo {
@@ -154,7 +195,6 @@ func (d *Driver) HandleCommand(ctx context.Context, cloud *aqara.Client, did, co
 		opt, _ := payload["option"].(string)
 		code, ok := sensitivityToCode[opt]
 		if !ok {
-			// Also accept raw codes "1", "2", "3"
 			if _, okRaw := codeToSensitivity[opt]; okRaw {
 				code = opt
 			} else {
@@ -185,4 +225,138 @@ func (d *Driver) HandleCommand(ctx context.Context, cloud *aqara.Client, did, co
 	default:
 		return fmt.Errorf("unsupported fp2 command %q", command)
 	}
+}
+
+// --- Optional devices.Learner implementation (FP2 Doorway & Cross-Room Portal Discovery) ---
+
+// LearningKind identifies the FP2's doorway discovery learner.
+func (d *Driver) LearningKind() string { return "doorways" }
+
+// Observe feeds a DoorObservation into the FP2 doorway learner and returns whether a track exited at a door.
+func (d *Driver) Observe(did string, now time.Time, event any) (any, bool) {
+	dl := d.doorLearner()
+	obs, ok := event.(DoorObservation)
+	if dl == nil || !ok {
+		return nil, false
+	}
+	if obs.Flush {
+		dl.FlushDevice(did, now, obs.EntranceBlocks)
+		return false, true
+	}
+	exitedAtDoor := dl.ObserveFrame(did, now, obs.Targets, obs.EntranceBlocks)
+	return exitedAtDoor, true
+}
+
+// Report returns the generic devices.LearningReport backed by the FP2 doorway heatmap.
+func (d *Driver) Report(did string) devices.LearningReport {
+	dl := d.doorLearner()
+	if dl == nil {
+		return devices.LearningReport{Kind: d.LearningKind(), DisplayName: "Doorway Discovery"}
+	}
+	rep := dl.Snapshot(did)
+	suggestions := make([]devices.LearningSuggestion, 0, len(rep.SuggestedDoors))
+	for i, sd := range rep.SuggestedDoors {
+		suggestions = append(suggestions, devices.LearningSuggestion{
+			ID:             fmt.Sprintf("doorway_%d", i+1),
+			Label:          fmt.Sprintf("Doorway #%d", i+1),
+			Confidence:     sd.Confidence,
+			Summary:        fmt.Sprintf("In: %d, Out: %d, Handoffs: %d (%d cells)", sd.EntryHits, sd.ExitHits, sd.HandoffHits, len(sd.Blocks)),
+			ConnectedRooms: sd.ConnectedRooms,
+			Data: map[string]any{
+				"blocks":     sd.Blocks,
+				"center_col": sd.CenterCol,
+				"center_row": sd.CenterRow,
+			},
+		})
+	}
+	return devices.LearningReport{
+		Kind:        d.LearningKind(),
+		DisplayName: "Doorway Discovery",
+		TotalEvents: rep.TotalEvents,
+		Suggestions: suggestions,
+		Details:     rep,
+	}
+}
+
+// ApplyLearned writes suggested (or caller-specified) doorway blocks to the FP2's Entrance/Exit zone.
+func (d *Driver) ApplyLearned(ctx context.Context, cloud *aqara.Client, did string, payload map[string]any) error {
+	dl := d.doorLearner()
+	var blocks []int
+	if raw, ok := payload["blocks"]; ok {
+		switch v := raw.(type) {
+		case []int:
+			blocks = append(blocks, v...)
+		case []any:
+			for _, item := range v {
+				switch n := item.(type) {
+				case float64:
+					blocks = append(blocks, int(n))
+				case int:
+					blocks = append(blocks, n)
+				}
+			}
+		}
+	}
+	if len(blocks) == 0 && dl != nil {
+		for _, sd := range dl.Snapshot(did).SuggestedDoors {
+			blocks = append(blocks, sd.Blocks...)
+		}
+	}
+	if len(blocks) == 0 {
+		return fmt.Errorf("no doorway blocks discovered yet")
+	}
+
+	curZones, err := cloud.ListZones(ctx, did)
+	if err != nil {
+		return err
+	}
+
+	var target aqara.Zone
+	isNew := true
+	seen := make(map[int]struct{})
+	for _, z := range curZones {
+		if z.RegionType == aqara.RegionEntrance {
+			target = z
+			isNew = false
+			for _, b := range z.BlockList {
+				seen[b] = struct{}{}
+			}
+			break
+		}
+	}
+	if isNew {
+		name, _ := payload["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			name = "Entrance / Exit"
+		}
+		target = aqara.Zone{
+			DeviceID:   did,
+			Name:       name,
+			RegionType: aqara.RegionEntrance,
+			ColorID:    4,
+		}
+	}
+	for _, b := range blocks {
+		if b >= 1 && b <= aqara.GridBlockCount {
+			seen[b] = struct{}{}
+		}
+	}
+	merged := make([]int, 0, len(seen))
+	for b := range seen {
+		merged = append(merged, b)
+	}
+	sort.Ints(merged)
+	target.DeviceID = did
+	target.BlockList = merged
+
+	return cloud.SetZone(ctx, did, target, isNew)
+}
+
+// ResetLearned clears learned doorway data for did.
+func (d *Driver) ResetLearned(did string) error {
+	if dl := d.doorLearner(); dl != nil {
+		dl.Reset(did)
+	}
+	return nil
 }

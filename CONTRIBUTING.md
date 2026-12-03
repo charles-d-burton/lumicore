@@ -99,6 +99,28 @@ reg, err := devices.NewDefaultRegistry(
 )
 ```
 
+### Optional: Implementing `devices.Learner` (Pluggable Sensor Learning)
+
+If your Aqara sensor supports behavioral or environmental learning over time (such as the FP2's doorway discovery, an FP1E's noise-floor calibration, or a lock/contact sensor's entry pattern learning), implement the optional [`devices.Learner`](internal/devices/driver.go) interface on your driver:
+
+```go
+type Learner interface {
+    LearningKind() string
+    Observe(did string, now time.Time, event any) (any, bool)
+    Report(did string) LearningReport
+    ApplyLearned(ctx context.Context, cloud *aqara.Client, did string, payload map[string]any) error
+    ResetLearned(did string) error
+}
+```
+
+Any driver implementing `devices.Learner` automatically gets:
+- `learning` reports embedded in `GET /api/v1/devices` and WebSocket snapshots
+- `GET /api/v1/devices/{did}/learning`
+- `POST /api/v1/devices/{did}/learning/apply`
+- `POST /api/v1/devices/{did}/learning/reset`
+
+See [`internal/devices/fp2/driver.go`](internal/devices/fp2/driver.go) for a complete reference implementation (`LearningKind() == "doorways"`).
+
 ### Step 3: Add Unit Tests & Run Checks
 
 Add tests under `internal/devices/<product>/driver_test.go` (or `internal/devices/driver_test.go`) covering:

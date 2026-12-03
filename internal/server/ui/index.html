@@ -263,6 +263,7 @@
       <div class="btn-group">
         <button id="tool-paint" class="active-tool">Paint Cells</button>
         <button id="tool-erase">Erase Cells</button>
+        <button id="btn-door-heat">Door Heatmap</button>
         <button id="btn-live-lease">Stream Live Radar</button>
       </div>
     </div>
@@ -315,6 +316,15 @@
         <span>Selected Cells</span>
         <strong id="ed-count">0</strong>
       </div>
+      <div class="field" id="ed-link-row" style="display:none;">
+        <label for="ed-hk-link">Correlated HomeKit Sensor</label>
+        <select id="ed-hk-link"></select>
+        <span id="ed-hk-meta" style="font-size:11px;color:var(--muted);"></span>
+      </div>
+      <div class="field-row" id="ed-ignore-row" style="display:none;">
+        <span>Ignore for People Count (Pet / Fan)</span>
+        <input type="checkbox" id="ed-ignore" />
+      </div>
       <p style="font-size:12px;color:var(--muted);margin:6px 0 10px;">
         Click or drag on the 16×20 grid to paint or erase cells for this zone. LumiCore automatically backs up your zones before every save.
       </p>
@@ -323,6 +333,17 @@
         <button id="btn-cancel-zone">Cancel</button>
         <button id="btn-delete-zone" class="danger" style="display:none;">Delete</button>
       </div>
+    </div>
+
+    <div id="doors-panel" style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px;">
+      <div class="toolbar" style="margin-bottom:6px;">
+        <h2 style="margin:0;">Auto-Discovered Doors</h2>
+        <button id="btn-reset-doors" style="font-size:11px;padding:4px 8px;">Reset</button>
+      </div>
+      <div id="doors-summary" style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+        Observing room walks to detect doorways...
+      </div>
+      <div id="doors-list" class="zone-list" style="max-height:180px;"></div>
     </div>
   </section>
 </main>
@@ -343,6 +364,7 @@
   let editingZone = null; // { ...zone, isNew, blocks: Set<number> }
   let toolMode = "paint"; // "paint" | "erase"
   let dragging = false;
+  let showDoorHeatmap = false;
   let leaseTimer = null;
   let streamingLeaseDid = null;
 
@@ -477,13 +499,53 @@
     $("btn-live-lease").className = streamingLeaseDid === activeDid ? "active-tool" : "";
 
     renderZones();
+    renderDoors();
     renderGrid();
+  }
+
+  function renderDoors() {
+    const dev = activeDevice();
+    const doors = (dev && dev.doors) || {};
+    const events = doors.total_events || 0;
+    const suggested = doors.suggested_doors || [];
+    $("doors-summary").textContent = events
+      ? `${events} room walk${events === 1 ? "" : "s"} observed · ${suggested.length} doorway${suggested.length === 1 ? "" : "s"} detected`
+      : "No completed walks recorded yet. Walk in and out of the room a few times.";
+
+    const list = $("doors-list");
+    if (!suggested.length) {
+      list.innerHTML = '<div class="empty" style="padding:10px 4px;">Keep walking normally — doorways appear automatically after 2+ entries/exits.</div>';
+      return;
+    }
+    list.innerHTML = "";
+    suggested.forEach((sd, idx) => {
+      const row = document.createElement("div");
+      row.className = "zone-row";
+      row.style.cursor = "default";
+      const conn = (sd.connected_rooms || []).length ? ` · ↔ ${sd.connected_rooms.join(", ")}` : "";
+      row.innerHTML = `
+        <span style="display:flex;flex-direction:column;min-width:0;flex:1;">
+          <span style="font-weight:600;font-size:13px;">Doorway #${idx + 1} (${Math.round((sd.confidence || 0) * 100)}%)</span>
+          <span style="font-size:11px;color:var(--muted);">In: ${sd.entry_hits} · Out: ${sd.exit_hits}${sd.handoff_hits ? ` · Handoffs: ${sd.handoff_hits}` : ""}${esc(conn)} · ${sd.blocks.length} cells</span>
+        </span>
+        <button class="primary" style="font-size:11px;padding:5px 8px;flex-shrink:0;">Apply</button>`;
+      row.querySelector("button").onclick = async () => {
+        if (!activeDid) return;
+        try {
+          await api("POST", `api/v1/devices/${activeDid}/doors/apply`, { blocks: sd.blocks });
+          toast(`Applied Doorway #${idx + 1} as Entrance/Exit zone (backup saved first)`);
+        } catch (err) { toast(err.message, true); }
+      };
+      list.appendChild(row);
+    });
   }
 
   function renderZones() {
     const dev = activeDevice();
     const list = $("zone-list");
     const zones = (dev && dev.zones) || [];
+    const linksByRange = new Map(((dev && dev.zone_links) || []).map((l) => [l.range_id, l]));
+    const ignoredSet = new Set(((dev && dev.ignored_zones) || []).map((n) => n.toLowerCase()));
     if (!zones.length) {
       list.innerHTML = '<div class="empty">No zones loaded. Click Refresh to fetch from Aqara Cloud.</div>';
     } else {
@@ -491,13 +553,20 @@
       zones.forEach((z, idx) => {
         const row = document.createElement("div");
         const isEditing = editingZone && !editingZone.isNew && editingZone.rangeId === z.rangeId;
+        const link = linksByRange.get(z.rangeId);
+        const isIgnored = z.name && ignoredSet.has(z.name.toLowerCase());
+        const subParts = [`${REGION_NAMES[z.regionType] || ""} (${(z.blockList || []).length})`];
+        if (link) subParts.push(`🔗 ${link.entity_name || link.entity_id} (${Math.round((link.confidence || 0) * 100)}%)`);
+        if (isIgnored) subParts.push("🚫 Ignored");
         row.className = "zone-row" + (isEditing ? " active" : "");
         row.innerHTML = `
-          <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <span style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
             <i class="swatch" style="background:${zoneColor(z, idx)}"></i>
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(z.name || REGION_NAMES[z.regionType] || "Zone")}</span>
-          </span>
-          <span style="font-size:11px;color:var(--muted);flex-shrink:0;">${REGION_NAMES[z.regionType] || ""} (${(z.blockList || []).length})</span>`;
+            <span style="display:flex;flex-direction:column;min-width:0;">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;">${esc(z.name || REGION_NAMES[z.regionType] || "Zone")}</span>
+              <span style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(subParts.join(" · "))}</span>
+            </span>
+          </span>`;
         row.onclick = () => startEditZone(z);
         list.appendChild(row);
       });
@@ -516,6 +585,28 @@
     $("ed-sens").value = String(editingZone.sensitivity || 2);
     $("ed-count").textContent = String(editingZone.blocks.size);
     $("btn-delete-zone").style.display = !editingZone.isNew && editingZone.regionType === 0 ? "inline-block" : "none";
+
+    // Correlated HomeKit Sensor & Ignored Zone controls (for existing detection zones)
+    const showDetExtras = !editingZone.isNew && editingZone.regionType === 0;
+    $("ed-link-row").style.display = showDetExtras ? "flex" : "none";
+    $("ed-ignore-row").style.display = showDetExtras ? "flex" : "none";
+    if (showDetExtras && dev) {
+      const sel = $("ed-hk-link");
+      const link = linksByRange.get(editingZone.rangeId);
+      const localEnts = dev.local_entities || [];
+      sel.innerHTML = '<option value="">Auto (co-occurrence)</option>';
+      for (const le of localEnts) {
+        const opt = document.createElement("option");
+        opt.value = le.entity_id;
+        opt.textContent = `${le.name || le.entity_id} (${le.entity_id})`;
+        sel.appendChild(opt);
+      }
+      sel.value = link && link.source === "manual" ? link.entity_id : "";
+      $("ed-hk-meta").textContent = link
+        ? `Linked via ${link.source}: ${link.entity_name || link.entity_id} (${Math.round((link.confidence || 0) * 100)}% confidence${link.hits ? `, ${link.hits} pts` : ""})`
+        : "Walk into this zone a couple of times or pick its HomeKit sensor manually.";
+      $("ed-ignore").checked = Boolean(editingZone.name && ignoredSet.has(editingZone.name.toLowerCase()));
+    }
   }
 
   function startEditZone(z) {
@@ -588,6 +679,29 @@
           cells[b - 1].style.background = col;
           cells[b - 1].classList.add("selected-edit");
         }
+      }
+    }
+
+    // Optional Door Discovery Heatmap overlay
+    if (showDoorHeatmap && dev.doors && dev.doors.heatmap) {
+      const hm = dev.doors.heatmap;
+      const vals = Object.values(hm);
+      const maxV = vals.length ? Math.max(...vals) : 1;
+      for (const [bStr, score] of Object.entries(hm)) {
+        const b = Number(bStr);
+        if (b >= 1 && b <= 320 && score > 0) {
+          const alpha = (0.22 + 0.65 * (score / maxV)).toFixed(2);
+          cells[b - 1].style.background = `rgba(251, 146, 60, ${alpha})`;
+        }
+      }
+      for (const [idx, sd] of ((dev.doors.suggested_doors || []).entries())) {
+        const lbl = document.createElement("div");
+        lbl.className = "zone-label";
+        lbl.style.background = "rgba(234, 88, 12, 0.85)";
+        lbl.textContent = `Door #${idx + 1}`;
+        lbl.style.left = `${(sd.center_col / 16) * 100}%`;
+        lbl.style.top = `${(sd.center_row / 20) * 100}%`;
+        overlay.appendChild(lbl);
       }
     }
 
@@ -667,6 +781,19 @@
     $("tool-erase").className = "active-tool";
     $("tool-paint").className = "";
   };
+  $("btn-door-heat").onclick = () => {
+    showDoorHeatmap = !showDoorHeatmap;
+    $("btn-door-heat").className = showDoorHeatmap ? "active-tool" : "";
+    renderGrid();
+  };
+  $("btn-reset-doors").onclick = async () => {
+    if (!activeDid) return;
+    if (!confirm("Reset learned doorway heatmap for this room?")) return;
+    try {
+      await api("POST", `api/v1/devices/${activeDid}/doors/reset`);
+      toast("Door heatmap reset");
+    } catch (err) { toast(err.message, true); }
+  };
   $("btn-live-lease").onclick = () => {
     if (!activeDid) return;
     if (streamingLeaseDid === activeDid) stopViewerLease();
@@ -711,6 +838,34 @@
     } catch (e) {
       toast(e.message, true);
     }
+  };
+
+  $("ed-hk-link").onchange = async (e) => {
+    if (!editingZone || editingZone.isNew || !activeDid) return;
+    try {
+      await api("POST", `api/v1/devices/${activeDid}/zone-links`, {
+        range_id: editingZone.rangeId,
+        entity_id: e.target.value,
+      });
+      toast(e.target.value ? "Pinned HomeKit sensor link" : "Switched link to automatic correlation");
+    } catch (err) { toast(err.message, true); }
+  };
+
+  $("ed-ignore").onchange = async (e) => {
+    const dev = activeDevice();
+    if (!editingZone || !editingZone.name || !activeDid || !dev) return;
+    const cur = new Set((dev.ignored_zones || []).map((n) => n.trim()).filter(Boolean));
+    if (e.target.checked) {
+      cur.add(editingZone.name);
+    } else {
+      for (const n of Array.from(cur)) {
+        if (n.toLowerCase() === editingZone.name.toLowerCase()) cur.delete(n);
+      }
+    }
+    try {
+      await api("POST", `api/v1/devices/${activeDid}/ignored-zones`, { ignored_zones: Array.from(cur) });
+      toast(e.target.checked ? `Ignoring "${editingZone.name}" for people count` : `Counting "${editingZone.name}" again`);
+    } catch (err) { toast(err.message, true); }
   };
 
   $("ctrl-sensitivity").onchange = async (e) => {

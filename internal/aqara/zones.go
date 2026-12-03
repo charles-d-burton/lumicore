@@ -137,8 +137,8 @@ func (zm *ZoneMap) DetectionZonesAt(col, row float64) []Zone {
 }
 
 func ValidateZone(z Zone, deviceID string, isNew bool) error {
-	if isNew && z.RegionType != RegionDetection {
-		return fmt.Errorf("only detection zones may be created (regionType=%d)", z.RegionType)
+	if isNew && z.RegionType != RegionDetection && z.RegionType != RegionEntrance {
+		return fmt.Errorf("only detection or entrance zones may be created (regionType=%d)", z.RegionType)
 	}
 	if isNew && z.RangeID != 0 {
 		return fmt.Errorf("new zone must not carry rangeId %d", z.RangeID)

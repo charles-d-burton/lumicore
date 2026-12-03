@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to **LumiCore** are documented in this file.
+*(The Home Assistant App changelog is also mirrored in [`lumicore/CHANGELOG.md`](lumicore/CHANGELOG.md) so Home Assistant Supervisor displays release notes directly in the Apps UI.)*
+
+## [0.4.0] - 2026-12-03
+
+### Added
+- **Auto-Door Discovery & Cross-Room Portals:** Learns doorway locations from walking radar tracks (excluding stationary ghosts and ignored pet zones), detects connected rooms via cross-room handoffs, adds a **Door Heatmap** overlay and 1-click **Apply as Entrance/Exit Zone** button in LumiCore Studio, and accelerates room-clear dwell when exiting through a doorway.
+- **Pluggable `devices.Learner` Interface:** Optional Go interface allowing any Aqara device driver to implement behavioral or environmental learning with automatic `/api/v1/devices/{did}/learning` API endpoints.
+- **HomeKit ↔ Aqara Zone Auto-Correlation:** Empirically correlates local HomeKit occupancy entities with Aqara Cloud zones over time (with manual pinning in Studio) and optionally syncs HomeKit display names when zones are renamed without altering `entity_id`s.
+- **Ignored Zones (Pet / Fan Protection):** Mark detection zones (such as `Cat Desk`) as ignored for people counting in LumiCore Studio while keeping local HomeKit sensors active.
+- **1-Step Automatic App Updates:** Updating LumiCore in Home Assistant Marketplace automatically updates the background Supervisor App container on startup, and new installs enable `Auto update` by default.
+
+### Fixed
+- Persisted registered Aqara devices across App container restarts (`/data/lumicore/devices.json`) and added automatic re-sync in the Home Assistant coordinator on WebSocket reconnect.
+
+## [0.2.0] - 2026-12-03
+
+### Added
+- **LumiCore Studio Web UI** via Home Assistant Ingress (`Open Web UI` / sidebar): interactive 16×20 FP2 zone editor, automatic pre-save zone backups, live radar viewer leases, and FP2 settings controls.
+- Custom LumiCore brand icons for Home Assistant Marketplace and Supervisor Apps.
+
+### Fixed
+- Replaced direct `SUPERVISOR_TOKEN` HTTP calls with Home Assistant's managed `get_supervisor_client(hass)` + `homeassistant.helpers.hassio.is_hassio` to eliminate the Supervisor deprecation warning on HA 2026+.
+- Fixed deterministic HTTP header ordering for `Clientid` in `app/view/subscribe`.
+
+## [0.1.0] - 2026-12-03
+
+### Added
+- Initial release: zero-dependency pure-Go Aqara platform sidecar, pluggable `devices.Driver` registry with built-in FP2 driver, occupancy-gated cloud streaming + circuit breaker, spatial/temporal multi-person filtering, atomic `0600` session management, multi-arch GHCR container publishing, and dynamic Home Assistant Marketplace integration.

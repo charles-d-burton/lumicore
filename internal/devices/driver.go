@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/charles-d-burton/lumicore/internal/aqara"
 )
@@ -40,6 +41,39 @@ type RefreshResult struct {
 	Values     map[string]any            `json:"values"`
 	Attributes map[string]map[string]any `json:"attributes,omitempty"`
 	Zones      []aqara.Zone              `json:"zones,omitempty"`
+}
+
+// LearningSuggestion represents one actionable insight learned by a device over time
+// (for example, a discovered FP2 doorway, an FP1E interference hotspot, or a lock schedule).
+type LearningSuggestion struct {
+	ID             string         `json:"id"`
+	Label          string         `json:"label"`
+	Confidence     float64        `json:"confidence"`
+	Summary        string         `json:"summary"`
+	ConnectedRooms []string       `json:"connected_rooms,omitempty"`
+	Data           map[string]any `json:"data,omitempty"`
+}
+
+// LearningReport is the generic JSON-serializable learning state returned by any Driver
+// implementing the optional Learner interface.
+type LearningReport struct {
+	Kind        string               `json:"kind"`
+	DisplayName string               `json:"display_name"`
+	TotalEvents int                  `json:"total_events"`
+	Suggestions []LearningSuggestion `json:"suggestions,omitempty"`
+	Details     any                  `json:"details,omitempty"`
+}
+
+// Learner is an optional interface that any Aqara Driver can implement when the sensor
+// supports behavioral or environmental learning over time (e.g. doorway discovery, noise-floor
+// calibration, entry patterns). LumiCore automatically exposes /api/v1/devices/{did}/learning
+// endpoints and persists state for any Driver that implements Learner.
+type Learner interface {
+	LearningKind() string
+	Observe(did string, now time.Time, event any) (any, bool)
+	Report(did string) LearningReport
+	ApplyLearned(ctx context.Context, cloud *aqara.Client, did string, payload map[string]any) error
+	ResetLearned(did string) error
 }
 
 // Driver is the extension interface implemented by each Aqara product plugin (e.g. FP2, FP1E, U200, G4).

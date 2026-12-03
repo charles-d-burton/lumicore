@@ -32,6 +32,7 @@ class AddonStatus:
     installed: bool
     running: bool
     hostname: str
+    update_available: bool = False
 
     @property
     def url(self) -> str:
@@ -129,6 +130,10 @@ async def async_get_addon_status(hass: HomeAssistant, slug: str) -> AddonStatus:
     try:
         info = await client.addons.addon_info(slug)
         version = getattr(info, "version", None)
+        version_latest = getattr(info, "version_latest", None)
+        update_avail = bool(getattr(info, "update_available", False)) or (
+            bool(version) and bool(version_latest) and str(version) != str(version_latest)
+        )
         state = str(getattr(info, "state", "")).lower()
         hostname = str(getattr(info, "hostname", "") or slug.replace("_", "-"))
         return AddonStatus(
@@ -136,6 +141,7 @@ async def async_get_addon_status(hass: HomeAssistant, slug: str) -> AddonStatus:
             installed=bool(version),
             running=state == "started",
             hostname=hostname,
+            update_available=update_avail,
         )
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Supervisor addon_info(%s) unavailable: %s", slug, err)
@@ -202,10 +208,10 @@ async def async_install_and_start_addon(
         from aiohasupervisor.models import AddonBoot, AddonsOptions  # noqa: PLC0415
 
         await client.addons.set_addon_options(
-            slug, AddonsOptions(boot=AddonBoot.AUTO, watchdog=True)
+            slug, AddonsOptions(boot=AddonBoot.AUTO, watchdog=True, auto_update=True)
         )
     except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("Could not set LumiCore App boot/watchdog options: %s", err)
+        _LOGGER.debug("Could not set LumiCore App boot/watchdog/auto_update options: %s", err)
 
     if not status.running:
         _LOGGER.info("Starting LumiCore App container (%s)", slug)
@@ -221,10 +227,37 @@ async def async_install_and_start_addon(
     return status
 
 
+async def _async_update_addon_if_available(
+    hass: HomeAssistant, client: Any, slug: str
+) -> AddonStatus:
+    """Reload the Supervisor store and auto-update the LumiCore App if a newer image is published."""
+    try:
+        await client.store.reload()
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Supervisor store reload skipped: %s", err)
+
+    status = await async_get_addon_status(hass, slug)
+    if not status.installed or not status.update_available:
+        return status
+
+    _LOGGER.info("Auto-updating LumiCore App container (%s) to latest version", slug)
+    try:
+        if hasattr(client.store, "update_addon"):
+            await client.store.update_addon(slug)
+        elif hasattr(client.addons, "update_addon"):
+            await client.addons.update_addon(slug)
+        return await async_get_addon_status(hass, slug)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning(
+            "LumiCore App auto-update failed (continuing with installed version): %s", err
+        )
+        return status
+
+
 async def async_ensure_addon_running(
     hass: HomeAssistant, slug: str | None = None
 ) -> AddonStatus:
-    """Called at HA startup to ensure a previously configured LumiCore App is running and healthy."""
+    """Called at HA startup to ensure a previously configured LumiCore App is up to date, running, and healthy."""
     if not is_supervisor_available(hass):
         raise LumiCoreSupervisorError("Home Assistant Supervisor is not available")
 
@@ -234,6 +267,8 @@ async def async_ensure_addon_running(
 
     if not status.installed:
         return await async_install_and_start_addon(hass, resolved_slug)
+
+    status = await _async_update_addon_if_available(hass, client, resolved_slug)
 
     if not status.running:
         _LOGGER.info("Starting stopped LumiCore App container (%s)", resolved_slug)

@@ -3,6 +3,7 @@ package tracker
 import (
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,6 +51,7 @@ type PersonFilter struct {
 	mu             sync.Mutex
 	cfg            FilterConfig
 	zoneMap        *aqara.ZoneMap
+	ignoredZones   map[string]struct{}
 	stableCount    int
 	pendingDir     int
 	pendingSince   time.Time
@@ -58,6 +60,7 @@ type PersonFilter struct {
 	lastClustered  int
 	lastClusters   []Cluster
 	lastZoneCounts map[string]int
+	lastActiveRIDs []int
 }
 
 func NewPersonFilter(cfg FilterConfig) *PersonFilter {
@@ -100,6 +103,31 @@ func (f *PersonFilter) SetZones(zones []aqara.Zone) {
 	f.zoneMap = aqara.BuildZoneMap(zones)
 }
 
+// SetIgnoredZones excludes radar targets inside named detection zones (e.g. "Cat Desk")
+// from people counting while keeping those zones visible for HomeKit correlation.
+func (f *PersonFilter) SetIgnoredZones(names []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		if t := strings.ToLower(strings.TrimSpace(n)); t != "" {
+			m[t] = struct{}{}
+		}
+	}
+	f.ignoredZones = m
+}
+
+// ActiveRangeIDs returns Aqara rangeIds currently containing active person targets (including ignored zones)
+// so HomeKit occupancy transitions can empirically correlate with Aqara zones.
+func (f *PersonFilter) ActiveRangeIDs(now time.Time) []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lastFrameAt.IsZero() || now.Sub(f.lastFrameAt) > f.cfg.StaleTimeout {
+		return nil
+	}
+	return append([]int(nil), f.lastActiveRIDs...)
+}
+
 func (f *PersonFilter) Reset() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -110,9 +138,32 @@ func (f *PersonFilter) Reset() {
 	f.lastClustered = 0
 	f.lastClusters = nil
 	f.lastZoneCounts = map[string]int{}
+	f.lastActiveRIDs = nil
+}
+
+func (f *PersonFilter) isInIgnoredZoneLocked(col, row float64) bool {
+	if len(f.ignoredZones) == 0 || f.zoneMap == nil {
+		return false
+	}
+	dz := f.zoneMap.DetectionZonesAt(col, row)
+	if len(dz) == 0 {
+		return false
+	}
+	for _, z := range dz {
+		if _, ignored := f.ignoredZones[strings.ToLower(strings.TrimSpace(z.Name))]; !ignored {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *PersonFilter) Ingest(now time.Time, raw []aqara.RawTarget) bool {
+	return f.IngestWithDoor(now, raw, false)
+}
+
+// IngestWithDoor processes one radar frame; if fastExit is true (a track exited through a known
+// or learned doorway), decrease dwell is shortened by 75% for faster room clear response.
+func (f *PersonFilter) IngestWithDoor(now time.Time, raw []aqara.RawTarget, fastExit bool) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -121,6 +172,7 @@ func (f *PersonFilter) Ingest(now time.Time, raw []aqara.RawTarget) bool {
 	f.lastFrameAt = now
 	f.lastRawCount = len(raw)
 
+	activeRIDSet := make(map[int]struct{})
 	valid := make([]aqara.RawTarget, 0, len(raw))
 	for _, t := range raw {
 		if t.TargetType != aqara.TargetPerson {
@@ -132,8 +184,24 @@ func (f *PersonFilter) Ingest(now time.Time, raw []aqara.RawTarget) bool {
 		if aqara.BlockAt(t.Col, t.Row) == 0 {
 			continue
 		}
+		if f.zoneMap != nil {
+			for _, z := range f.zoneMap.DetectionZonesAt(t.Col, t.Row) {
+				if z.RangeID > 0 {
+					activeRIDSet[z.RangeID] = struct{}{}
+				}
+			}
+		}
+		if f.isInIgnoredZoneLocked(t.Col, t.Row) {
+			continue
+		}
 		valid = append(valid, t)
 	}
+	activeRIDs := make([]int, 0, len(activeRIDSet))
+	for rid := range activeRIDSet {
+		activeRIDs = append(activeRIDs, rid)
+	}
+	sort.Ints(activeRIDs)
+	f.lastActiveRIDs = activeRIDs
 
 	clusters := clusterTargets(valid, f.cfg.MinSeparationBlocks, f.zoneMap)
 	f.lastClusters = clusters
@@ -153,9 +221,46 @@ func (f *PersonFilter) Ingest(now time.Time, raw []aqara.RawTarget) bool {
 		}
 	}
 	f.lastZoneCounts = zCounts
-	f.applyDwellLocked(now, len(clusters))
+	f.applyDwellLocked(now, len(clusters), fastExit)
 
 	return f.stableCount != prevStable || !countsEqual(prevZones, f.lastZoneCounts)
+}
+
+// EntranceBlocks returns the current Aqara RegionEntrance block set for door-aware tracking.
+func (f *PersonFilter) EntranceBlocks() map[int]struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.zoneMap == nil || len(f.zoneMap.EntrBlocks) == 0 {
+		return nil
+	}
+	out := make(map[int]struct{}, len(f.zoneMap.EntrBlocks))
+	for b := range f.zoneMap.EntrBlocks {
+		out[b] = struct{}{}
+	}
+	return out
+}
+
+// FilterValidTargets filters raw radar slots down to valid person targets outside interference/edge/ignored zones.
+func (f *PersonFilter) FilterValidTargets(raw []aqara.RawTarget) []aqara.RawTarget {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	valid := make([]aqara.RawTarget, 0, len(raw))
+	for _, t := range raw {
+		if t.TargetType != aqara.TargetPerson {
+			continue
+		}
+		if f.zoneMap != nil && f.zoneMap.IsMasked(t.Col, t.Row) {
+			continue
+		}
+		if aqara.BlockAt(t.Col, t.Row) == 0 {
+			continue
+		}
+		if f.isInIgnoredZoneLocked(t.Col, t.Row) {
+			continue
+		}
+		valid = append(valid, t)
+	}
+	return valid
 }
 
 func (f *PersonFilter) Tick(now time.Time) bool {
@@ -201,7 +306,7 @@ func (f *PersonFilter) Snapshot(did, cloudStatus string, available, streaming bo
 	return snap
 }
 
-func (f *PersonFilter) applyDwellLocked(now time.Time, observed int) {
+func (f *PersonFilter) applyDwellLocked(now time.Time, observed int, fastExit bool) {
 	switch {
 	case observed > f.stableCount:
 		need := f.cfg.DwellIncrease
@@ -218,11 +323,15 @@ func (f *PersonFilter) applyDwellLocked(now time.Time, observed int) {
 			f.pendingSince = time.Time{}
 		}
 	case observed < f.stableCount:
+		need := f.cfg.DwellDecrease
+		if fastExit {
+			need = f.cfg.DwellDecrease / 4
+		}
 		if f.pendingDir != -1 {
 			f.pendingDir = -1
 			f.pendingSince = now
 		}
-		if now.Sub(f.pendingSince) >= f.cfg.DwellDecrease {
+		if now.Sub(f.pendingSince) >= need {
 			f.stableCount = observed
 			f.pendingDir = 0
 			f.pendingSince = time.Time{}
