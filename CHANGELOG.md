@@ -7,7 +7,7 @@ All notable changes to **LumiCore** are documented in this file.
 
 ### Changed
 - Restyled **LumiCore Studio** to match Home Assistant's native Light and Dark color schemes (`#fafafa` / `#ffffff` Light, `#111111` / `#1c1c1c` Dark, HA `#03a9f4` accent, Roboto typography), automatically syncing live Home Assistant theme variables inside Ingress with an `Auto / Light / Dark` toggle.
-- Added smooth animated target gliding on the 16×20 radar grid (~5 Hz position streaming while Studio viewer lease is active + persistent interpolated target dots).
+- Added smooth animated target gliding on the 16×20 radar grid: streams throttled ~4–5 Hz in-zone position updates whenever a person moves `≥ 0.15` blocks (zero extra Aqara API calls) and reuses persistent CSS-transitioned target dots instead of jumping between zones.
 
 ## [0.4.0] - 2026-12-03
 

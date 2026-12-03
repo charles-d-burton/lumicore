@@ -3,7 +3,7 @@
 ### UI Improvements
 - Restyled **LumiCore Studio** to match Home Assistant's native Light and Dark themes (`#fafafa` / `#ffffff` Light, `#111111` / `#1c1c1c` Dark, HA `#03a9f4` accent, Roboto typography).
 - Automatically inherits Home Assistant's live CSS theme variables when opened via Ingress (including custom HA themes) with a quick `Theme: Auto / Light / Dark` toggle in the header.
-- Smooth animated movement for live person dots on the 16×20 radar grid (~5 Hz position streaming while Studio is open with persistent interpolated target dots instead of jumping between zones).
+- Smooth animated movement for live person dots on the 16×20 radar grid: streams throttled ~4–5 Hz in-zone position updates whenever a person moves `≥ 0.15` blocks (with zero extra Aqara API calls) and glides persistent target dots smoothly via CSS transitions instead of jumping between zones.
 
 ## 0.4.0
 
