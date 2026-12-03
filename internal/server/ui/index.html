@@ -127,14 +127,56 @@
   .pill.err { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
   main {
     display: grid;
-    grid-template-columns: 280px minmax(360px, 1fr) 330px;
+    grid-template-columns: 250px minmax(480px, 1fr) 310px;
+    grid-template-areas:
+      "devices grid zones"
+      "controls grid zones";
+    align-items: start;
     gap: 16px;
     padding: 16px;
-    max-width: 1480px;
+    max-width: 1680px;
     margin: 0 auto;
   }
+  .area-devices { grid-area: devices; }
+  .area-controls { grid-area: controls; }
+  .area-grid { grid-area: grid; }
+  .area-zones { grid-area: zones; }
+  main.grid-expanded {
+    grid-template-columns: 230px minmax(640px, 1fr) 290px;
+    max-width: 100%;
+  }
   @media (max-width: 1120px) {
-    main { grid-template-columns: 1fr; }
+    main, main.grid-expanded {
+      grid-template-columns: 1fr;
+      grid-template-areas:
+        "devices"
+        "grid"
+        "zones"
+        "controls";
+      padding: 10px;
+      gap: 12px;
+    }
+    .device-list {
+      flex-direction: row;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      -webkit-overflow-scrolling: touch;
+    }
+    .device-item {
+      min-width: 190px;
+      flex-shrink: 0;
+    }
+  }
+  @media (max-width: 640px) {
+    header { padding: 8px 12px; gap: 8px; }
+    .brand { font-size: 17px; }
+    .card { padding: 12px; border-radius: 10px; }
+    .area-grid { padding: 10px 8px; }
+    button, select, input[type="text"], input[type="number"] {
+      min-height: 38px;
+      font-size: 14px;
+    }
+    .zone-label { font-size: 10px; padding: 1px 5px; }
   }
   .card {
     background: var(--panel);
@@ -191,7 +233,7 @@
   .grid-wrap {
     position: relative;
     width: 100%;
-    max-width: 560px;
+    max-width: 760px;
     margin: 0 auto;
     aspect-ratio: 16 / 20;
     background: var(--grid-bg);
@@ -199,7 +241,13 @@
     border-radius: 10px;
     overflow: hidden;
     user-select: none;
+    touch-action: pan-y;
+  }
+  .grid-wrap.editing {
     touch-action: none;
+  }
+  main.grid-expanded .grid-wrap {
+    max-width: 100%;
   }
   .sensor-badge {
     position: absolute; top: 4px; left: 50%; transform: translateX(-50%);
@@ -299,59 +347,59 @@
   </div>
 </header>
 
-<main>
-  <!-- Left column: Devices & Settings -->
-  <section style="display:flex;flex-direction:column;gap:16px;">
-    <div class="card">
-      <h2>Aqara Devices</h2>
-      <div id="device-list" class="device-list">
-        <div class="empty">Loading devices...</div>
-      </div>
-    </div>
-
-    <div class="card" id="settings-card" style="display:none;">
-      <h2>Device Controls</h2>
-      <div class="field-row">
-        <span>Sensitivity</span>
-        <select id="ctrl-sensitivity">
-          <option value="Low">Low</option>
-          <option value="Medium">Medium</option>
-          <option value="High">High</option>
-        </select>
-      </div>
-      <div class="field-row">
-        <span>Approach Distance</span>
-        <select id="ctrl-approach">
-          <option value="Far">Far</option>
-          <option value="Middle">Middle</option>
-          <option value="Close">Close</option>
-        </select>
-      </div>
-      <div class="field-row">
-        <span>AI Person Detection</span>
-        <input type="checkbox" id="ctrl-ai" />
-      </div>
-      <div class="btn-group" style="margin-top:10px;">
-        <button id="btn-refresh">Refresh</button>
-        <button id="btn-ai-learn">AI Learning</button>
-        <button id="btn-backup">Backup Zones</button>
-      </div>
-      <div id="backup-list" class="backup-list"></div>
+<main id="main-layout">
+  <!-- Devices -->
+  <section class="card area-devices">
+    <h2>Aqara Devices</h2>
+    <div id="device-list" class="device-list">
+      <div class="empty">Loading devices...</div>
     </div>
   </section>
 
+  <!-- Device Controls -->
+  <section class="card area-controls" id="settings-card" style="display:none;">
+    <h2>Device Controls</h2>
+    <div class="field-row">
+      <span>Sensitivity</span>
+      <select id="ctrl-sensitivity">
+        <option value="Low">Low</option>
+        <option value="Medium">Medium</option>
+        <option value="High">High</option>
+      </select>
+    </div>
+    <div class="field-row">
+      <span>Approach Distance</span>
+      <select id="ctrl-approach">
+        <option value="Far">Far</option>
+        <option value="Middle">Middle</option>
+        <option value="Close">Close</option>
+      </select>
+    </div>
+    <div class="field-row">
+      <span>AI Person Detection</span>
+      <input type="checkbox" id="ctrl-ai" />
+    </div>
+    <div class="btn-group" style="margin-top:10px;">
+      <button id="btn-refresh">Refresh</button>
+      <button id="btn-ai-learn">AI Learning</button>
+      <button id="btn-backup">Backup Zones</button>
+    </div>
+    <div id="backup-list" class="backup-list"></div>
+  </section>
+
   <!-- Center column: 16x20 Live Radar & Zone Painting Grid -->
-  <section class="card">
+  <section class="card area-grid">
     <div class="toolbar">
       <div>
         <strong id="active-title">Select an FP2 sensor</strong>
         <div id="active-sub" style="font-size:12px;color:var(--muted);"></div>
       </div>
       <div class="btn-group">
-        <button id="tool-paint" class="active-tool">Paint Cells</button>
-        <button id="tool-erase">Erase Cells</button>
-        <button id="btn-door-heat">Door Heatmap</button>
-        <button id="btn-live-lease">Stream Live Radar</button>
+        <button id="tool-paint" class="active-tool">Paint</button>
+        <button id="tool-erase">Erase</button>
+        <button id="btn-door-heat">Doors</button>
+        <button id="btn-expand-grid" title="Toggle extra-large grid">Expand</button>
+        <button id="btn-live-lease">Stream Live</button>
       </div>
     </div>
 
@@ -372,7 +420,7 @@
   </section>
 
   <!-- Right column: Zone List & Editor -->
-  <section class="card">
+  <section class="card area-zones">
     <div class="toolbar" style="margin-bottom:8px;">
       <h2 style="margin:0;">Zones (16×20)</h2>
       <button id="btn-new-zone" class="primary">+ New Zone</button>
@@ -580,13 +628,20 @@
           dragging = true;
           applyCellEdit(block);
         });
-        cell.addEventListener("pointerenter", () => {
-          if (dragging && editingZone) applyCellEdit(block);
-        });
         grid.appendChild(cell);
       }
     }
+    // Unified mouse + touch drag painting via elementFromPoint (works on iOS/Android Companion App)
+    grid.addEventListener("pointermove", (e) => {
+      if (!dragging || !editingZone) return;
+      e.preventDefault();
+      const hit = document.elementFromPoint(e.clientX, e.clientY);
+      if (hit && hit.classList && hit.classList.contains("cell") && hit.dataset.block) {
+        applyCellEdit(Number(hit.dataset.block));
+      }
+    });
     window.addEventListener("pointerup", () => { dragging = false; });
+    window.addEventListener("pointercancel", () => { dragging = false; });
   }
 
   function applyCellEdit(block) {
@@ -784,6 +839,7 @@
     }
 
     const ed = $("zone-editor");
+    $("grid-wrap").classList.toggle("editing", Boolean(editingZone));
     if (!editingZone) {
       ed.style.display = "none";
       return;
@@ -990,6 +1046,11 @@
     showDoorHeatmap = !showDoorHeatmap;
     $("btn-door-heat").className = showDoorHeatmap ? "active-tool" : "";
     renderGrid();
+  };
+  $("btn-expand-grid").onclick = () => {
+    const expanded = $("main-layout").classList.toggle("grid-expanded");
+    $("btn-expand-grid").className = expanded ? "active-tool" : "";
+    $("btn-expand-grid").textContent = expanded ? "Compact" : "Expand";
   };
   $("btn-reset-doors").onclick = async () => {
     if (!activeDid) return;

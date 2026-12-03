@@ -1,6 +1,6 @@
 name: LumiCore
 slug: lumicore
-version: "0.4.1"
+version: "0.4.2"
 description: Extensible cross-platform Go sidecar for Aqara devices — unlocks FP2 multi-person tracking, interactive 16x20 zone editor, cloud settings, and zone backups alongside local HomeKit/Matter.
 url: https://github.com/charles-d-burton/lumicore
 image: ghcr.io/charles-d-burton/lumicore

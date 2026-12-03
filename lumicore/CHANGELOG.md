@@ -1,3 +1,10 @@
+## 0.4.2
+
+### Mobile & Grid Improvements
+- Enlarged the 16×20 radar grid canvas (`max-width: 760px`, ~84% more cell area) and added a 1-click **Expand / Compact** toggle for full-width editing on desktop.
+- Reorganized the mobile layout so devices appear as a compact horizontal swipe strip at the top, followed immediately by the full-width 16×20 radar grid, then zones, then device controls (with larger touch targets).
+- Added native touch-drag painting (`pointermove` + `elementFromPoint`) so dragging a finger across cells paints and erases smoothly on iOS/Android Home Assistant Companion apps while preserving normal page scrolling when not editing a zone.
+
 ## 0.4.1
 
 ### UI Improvements

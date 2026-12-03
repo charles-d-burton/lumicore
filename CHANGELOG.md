@@ -3,6 +3,12 @@
 All notable changes to **LumiCore** are documented in this file.
 *(The Home Assistant App changelog is also mirrored in [`lumicore/CHANGELOG.md`](lumicore/CHANGELOG.md) so Home Assistant Supervisor displays release notes directly in the Apps UI.)*
 
+## [0.4.2] - 2026-12-03
+
+### Changed
+- Enlarged the 16×20 radar grid canvas (`max-width: 760px`, ~84% more cell area) and added an **Expand / Compact** full-width toggle in LumiCore Studio.
+- Made LumiCore Studio mobile-first on smaller screens: horizontal swipeable device bar at top, full-width 16×20 grid immediately below, touch-friendly controls, and smooth finger-drag zone painting (`pointermove` + `elementFromPoint`) that preserves normal scrolling when not editing.
+
 ## [0.4.1] - 2026-12-03
 
 ### Changed
