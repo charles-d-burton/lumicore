@@ -1,8 +1,10 @@
 """Home Assistant Supervisor App (container) lifecycle management for LumiCore.
 
-Mirrors the official Matter / Z-Wave JS / Music Assistant pattern: automatically registers
-the LumiCore App repository, installs the prebuilt GHCR container, enables start-on-boot
-and watchdog, starts the container, and resolves its internal Docker hostname.
+Talks directly to the Home Assistant Supervisor REST API using SUPERVISOR_TOKEN so it
+works reliably across HAOS 2025/2026+ releases without depending on internal hassio
+wrapper imports. Automatically registers the LumiCore App repository, installs the
+prebuilt GHCR container, enables start-on-boot + watchdog, starts it, and resolves its
+internal Docker hostname.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import logging
+import os
 from typing import Any
 
 import aiohttp
@@ -39,21 +42,77 @@ class AddonStatus:
         return f"http://{host}:{ADDON_PORT}"
 
 
+def _supervisor_token() -> str:
+    return (
+        os.environ.get("SUPERVISOR_TOKEN")
+        or os.environ.get("HASSIO_TOKEN")
+        or ""
+    ).strip()
+
+
+def _supervisor_base_url() -> str:
+    host = (
+        os.environ.get("SUPERVISOR")
+        or os.environ.get("HASSIO")
+        or "supervisor"
+    ).strip()
+    if host.startswith(("http://", "https://")):
+        return host.rstrip("/")
+    return f"http://{host.rstrip('/')}"
+
+
 def is_supervisor_available(hass: HomeAssistant) -> bool:
-    """Return True if running on Home Assistant OS / Supervised with hassio loaded."""
+    """Return True if running on Home Assistant OS / Supervised."""
+    if _supervisor_token():
+        return True
     try:
-        from homeassistant.components.hassio import is_hassio  # noqa: PLC0415
+        from homeassistant.helpers.hassio import is_hassio  # noqa: PLC0415
 
-        return bool(is_hassio(hass))
+        if is_hassio(hass):
+            return True
     except Exception:  # noqa: BLE001
-        return False
+        pass
+    return "hassio" in hass.config.components
 
 
-def _get_supervisor_client(hass: HomeAssistant) -> Any:
-    """Return the aiohasupervisor client managed by Home Assistant's hassio integration."""
-    from homeassistant.components.hassio import get_supervisor_client  # noqa: PLC0415
-
-    return get_supervisor_client(hass)
+async def _supervisor_request(
+    hass: HomeAssistant,
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    timeout_sec: float = 60.0,
+) -> dict[str, Any]:
+    """Call the Home Assistant Supervisor REST API and return its `data` object."""
+    token = _supervisor_token()
+    if not token:
+        raise LumiCoreSupervisorError(
+            "SUPERVISOR_TOKEN is not available in this Home Assistant environment"
+        )
+    url = f"{_supervisor_base_url()}{path}"
+    headers = {"Authorization": f"Bearer {token}"}
+    session = async_get_clientsession(hass)
+    try:
+        async with session.request(
+            method,
+            url,
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout_sec),
+        ) as resp:
+            body = await resp.json(content_type=None)
+            if not isinstance(body, dict):
+                body = {}
+            if resp.status >= 400 or body.get("result") == "error":
+                msg = body.get("message") or f"HTTP {resp.status}"
+                raise LumiCoreSupervisorError(f"Supervisor {method} {path}: {msg}")
+            data = body.get("data")
+            return data if isinstance(data, dict) else {}
+    except LumiCoreSupervisorError:
+        raise
+    except (aiohttp.ClientError, TimeoutError) as err:
+        raise LumiCoreSupervisorError(
+            f"Unable to communicate with Supervisor ({method} {path}): {err}"
+        ) from err
 
 
 def _normalize_repo(url: str) -> str:
@@ -62,80 +121,67 @@ def _normalize_repo(url: str) -> str:
 
 async def async_ensure_repository(hass: HomeAssistant) -> None:
     """Ensure the LumiCore App repository is registered in Supervisor's App Store."""
-    client = _get_supervisor_client(hass)
     target = _normalize_repo(ADDON_REPO_URL)
     try:
-        store_info = await client.store.info()
-        repos = getattr(store_info, "repositories", None) or []
-        for repo in repos:
-            source = getattr(repo, "source", "") or (
-                repo.get("source", "") if isinstance(repo, dict) else ""
-            )
+        store = await _supervisor_request(hass, "GET", "/store")
+        for repo in store.get("repositories") or []:
+            source = repo.get("source", "") if isinstance(repo, dict) else ""
             if _normalize_repo(str(source)) == target:
                 return
-    except Exception as err:  # noqa: BLE001
+    except LumiCoreSupervisorError as err:
         _LOGGER.debug("Could not inspect existing Supervisor repositories: %s", err)
 
     _LOGGER.info("Adding LumiCore App repository %s to Supervisor", ADDON_REPO_URL)
     try:
-        await client.store.add_repository(ADDON_REPO_URL)
-    except Exception as err:
-        # Ignore benign "already exists" errors; re-raise genuine failures.
+        await _supervisor_request(
+            hass,
+            "POST",
+            "/store/repositories",
+            {"repository": ADDON_REPO_URL},
+            timeout_sec=90.0,
+        )
+    except LumiCoreSupervisorError as err:
         if "already" not in str(err).lower():
-            raise LumiCoreSupervisorError(
-                f"Failed to add LumiCore repository to Supervisor: {err}"
-            ) from err
+            raise
 
     try:
-        await client.store.reload()
-    except Exception as err:  # noqa: BLE001
+        await _supervisor_request(hass, "POST", "/store/reload", timeout_sec=60.0)
+    except LumiCoreSupervisorError as err:
         _LOGGER.debug("Supervisor store reload warning: %s", err)
 
 
 async def async_discover_addon_slug(hass: HomeAssistant) -> str:
     """Locate the installed or store slug for the LumiCore App (handles repo hash or local)."""
-    client = _get_supervisor_client(hass)
     candidates = [ADDON_SLUG, f"local_{ADDON_SHORT_SLUG}"]
 
-    # Check installed addons first
-    try:
-        installed = await client.addons.list()
-        for addon in installed or []:
-            slug = str(getattr(addon, "slug", ""))
-            if slug in candidates or slug.endswith(f"_{ADDON_SHORT_SLUG}"):
-                return slug
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("Could not list installed Supervisor apps: %s", err)
-
-    # Check store addons
-    try:
-        store_info = await client.store.info()
-        for addon in getattr(store_info, "addons", None) or []:
-            slug = str(getattr(addon, "slug", ""))
-            if slug in candidates or slug.endswith(f"_{ADDON_SHORT_SLUG}"):
-                return slug
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("Could not list Supervisor store apps: %s", err)
+    for path in ("/addons", "/store"):
+        try:
+            data = await _supervisor_request(hass, "GET", path)
+            for addon in data.get("addons") or []:
+                slug = str(addon.get("slug", "")) if isinstance(addon, dict) else ""
+                if slug in candidates or slug.endswith(f"_{ADDON_SHORT_SLUG}"):
+                    return slug
+        except LumiCoreSupervisorError as err:
+            _LOGGER.debug("Could not query Supervisor %s: %s", path, err)
 
     return ADDON_SLUG
 
 
 async def async_get_addon_status(hass: HomeAssistant, slug: str) -> AddonStatus:
     """Query Supervisor for installation state, running state, and internal DNS hostname."""
-    client = _get_supervisor_client(hass)
     try:
-        info = await client.addons.addon_info(slug)
-        version = getattr(info, "version", None)
-        state = str(getattr(info, "state", "")).lower()
-        hostname = str(getattr(info, "hostname", "") or slug.replace("_", "-"))
+        info = await _supervisor_request(hass, "GET", f"/addons/{slug}/info")
+        version = info.get("version")
+        state = str(info.get("state") or "").lower()
+        hostname = str(info.get("hostname") or slug.replace("_", "-"))
         return AddonStatus(
             slug=slug,
             installed=bool(version),
             running=state == "started",
             hostname=hostname,
         )
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("Supervisor addon_info(%s) failed: %s", slug, err)
+    except LumiCoreSupervisorError as err:
+        _LOGGER.debug("Supervisor addon info(%s) unavailable: %s", slug, err)
         return AddonStatus(
             slug=slug,
             installed=False,
@@ -177,42 +223,32 @@ async def async_install_and_start_addon(
     if not is_supervisor_available(hass):
         raise LumiCoreSupervisorError("Home Assistant Supervisor is not available")
 
-    client = _get_supervisor_client(hass)
     await async_ensure_repository(hass)
     slug = preferred_slug or await async_discover_addon_slug(hass)
     status = await async_get_addon_status(hass, slug)
 
     if not status.installed:
         _LOGGER.info("Installing LumiCore App container (%s) via Supervisor", slug)
-        try:
-            if hasattr(client.store, "install_addon"):
-                await client.store.install_addon(slug)
-            else:
-                await client.addons.install_addon(slug)
-        except Exception as err:
-            raise LumiCoreSupervisorError(
-                f"Failed to install LumiCore App ({slug}): {err}"
-            ) from err
+        await _supervisor_request(
+            hass, "POST", f"/store/addons/{slug}/install", timeout_sec=300.0
+        )
         status = await async_get_addon_status(hass, slug)
 
-    # Enable start-on-boot and watchdog so the container runs unattended with HAOS
     try:
-        from aiohasupervisor.models import AddonsOptions, AddonBoot  # noqa: PLC0415
-
-        await client.addons.set_addon_options(
-            slug, AddonsOptions(boot=AddonBoot.AUTO, watchdog=True)
+        await _supervisor_request(
+            hass,
+            "POST",
+            f"/addons/{slug}/options",
+            {"boot": "auto", "watchdog": True},
         )
-    except Exception as err:  # noqa: BLE001
+    except LumiCoreSupervisorError as err:
         _LOGGER.debug("Could not set LumiCore App boot/watchdog options: %s", err)
 
     if not status.running:
         _LOGGER.info("Starting LumiCore App container (%s)", slug)
-        try:
-            await client.addons.start_addon(slug)
-        except Exception as err:
-            raise LumiCoreSupervisorError(
-                f"Failed to start LumiCore App ({slug}): {err}"
-            ) from err
+        await _supervisor_request(
+            hass, "POST", f"/addons/{slug}/start", timeout_sec=60.0
+        )
         status = await async_get_addon_status(hass, slug)
 
     await async_wait_for_health(hass, status.url)
@@ -226,7 +262,6 @@ async def async_ensure_addon_running(
     if not is_supervisor_available(hass):
         raise LumiCoreSupervisorError("Home Assistant Supervisor is not available")
 
-    client = _get_supervisor_client(hass)
     resolved_slug = slug or await async_discover_addon_slug(hass)
     status = await async_get_addon_status(hass, resolved_slug)
 
@@ -235,12 +270,9 @@ async def async_ensure_addon_running(
 
     if not status.running:
         _LOGGER.info("Starting stopped LumiCore App container (%s)", resolved_slug)
-        try:
-            await client.addons.start_addon(resolved_slug)
-        except Exception as err:
-            raise LumiCoreSupervisorError(
-                f"Failed to start LumiCore App ({resolved_slug}): {err}"
-            ) from err
+        await _supervisor_request(
+            hass, "POST", f"/addons/{resolved_slug}/start", timeout_sec=60.0
+        )
         status = await async_get_addon_status(hass, resolved_slug)
 
     await async_wait_for_health(hass, status.url, timeout_sec=45.0)
