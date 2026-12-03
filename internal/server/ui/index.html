@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>LumiCore — Aqara Presence & Zone Studio</title>
+<style>
+  :root {
+    --bg: #0b1222;
+    --panel: #111c33;
+    --panel-alt: #162442;
+    --border: #24375c;
+    --text: #e6eefb;
+    --muted: #8ea4cc;
+    --accent: #38bdf8;
+    --teal: #2dd4bf;
+    --danger: #f87171;
+    --warn: #fbbf24;
+    --ok: #34d399;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 20px;
+    background: linear-gradient(90deg, #0d172c, #132544);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 18px;
+    letter-spacing: 0.3px;
+  }
+  .brand-dot {
+    width: 12px; height: 12px; border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 12px var(--accent);
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--panel-alt); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { color: var(--ok); border-color: rgba(52,211,153,0.4); }
+  .pill.live { color: var(--accent); border-color: rgba(56,189,248,0.5); }
+  .pill.err { color: var(--danger); border-color: rgba(248,113,113,0.5); }
+  main {
+    display: grid;
+    grid-template-columns: 280px minmax(360px, 1fr) 320px;
+    gap: 16px;
+    padding: 16px;
+    max-width: 1480px;
+    margin: 0 auto;
+  }
+  @media (max-width: 1120px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+  }
+  h2 {
+    margin: 0 0 10px;
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+  .device-list { display: flex; flex-direction: column; gap: 8px; }
+  .device-item {
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .device-item:hover { border-color: var(--accent); }
+  .device-item.active {
+    border-color: var(--accent);
+    background: rgba(56,189,248,0.12);
+  }
+  .device-title { font-weight: 600; font-size: 14px; }
+  .device-meta { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; margin-top: 4px; }
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; margin-bottom: 12px;
+  }
+  .btn-group { display: flex; flex-wrap: wrap; gap: 6px; }
+  button, select, input[type="text"], input[type="number"] {
+    background: var(--panel-alt);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 11px;
+    font-size: 13px;
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  button.primary:hover { background: #0369a1; }
+  button.danger { background: rgba(248,113,113,0.14); border-color: rgba(248,113,113,0.45); color: #fca5a5; }
+  button.active-tool { background: rgba(56,189,248,0.22); border-color: var(--accent); color: #fff; }
+  .grid-wrap {
+    position: relative;
+    width: 100%;
+    max-width: 560px;
+    margin: 0 auto;
+    aspect-ratio: 16 / 20;
+    background: #080f1d;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    user-select: none;
+    touch-action: none;
+  }
+  .sensor-badge {
+    position: absolute; top: 2px; left: 50%; transform: translateX(-50%);
+    z-index: 5; font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
+    background: rgba(56,189,248,0.2); border: 1px solid rgba(56,189,248,0.6);
+    color: #bae6fd; padding: 1px 8px; border-radius: 999px; pointer-events: none;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(16, 1fr);
+    grid-template-rows: repeat(20, 1fr);
+    width: 100%; height: 100%;
+  }
+  .cell {
+    border-right: 1px solid rgba(148,163,184,0.09);
+    border-bottom: 1px solid rgba(148,163,184,0.09);
+    cursor: crosshair;
+  }
+  .cell.selected-edit {
+    outline: 1.5px solid rgba(255,255,255,0.85);
+    outline-offset: -1.5px;
+  }
+  .overlay {
+    position: absolute; inset: 0; pointer-events: none; z-index: 4;
+  }
+  .target-dot {
+    position: absolute;
+    width: 16px; height: 16px;
+    transform: translate(-50%, -50%);
+    border-radius: 50%;
+    background: var(--teal);
+    border: 2px solid #fff;
+    box-shadow: 0 0 14px var(--teal), 0 0 28px rgba(45,212,191,0.65);
+  }
+  .zone-label {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    font-size: 11px; font-weight: 700;
+    color: #fff; text-shadow: 0 1px 4px #000;
+    background: rgba(8,15,29,0.55);
+    padding: 1px 6px; border-radius: 4px;
+    white-space: nowrap;
+  }
+  .zone-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; max-height: 260px; overflow-y: auto; }
+  .zone-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 8px;
+    background: var(--panel-alt); border: 1px solid var(--border); cursor: pointer;
+    font-size: 13px;
+  }
+  .zone-row.active { border-color: var(--accent); background: rgba(56,189,248,0.14); }
+  .swatch { width: 12px; height: 12px; border-radius: 3px; flex-shrink: 0; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; font-size: 12px; color: var(--muted); }
+  .field-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 13px; }
+  .legend {
+    display: flex; flex-wrap: wrap; gap: 10px; justify-content: center;
+    margin-top: 10px; font-size: 12px; color: var(--muted);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .toast {
+    position: fixed; bottom: 18px; right: 18px; z-index: 99;
+    background: #162442; border: 1px solid var(--accent); color: var(--text);
+    padding: 10px 14px; border-radius: 10px; font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    opacity: 0; pointer-events: none; transition: opacity 0.2s;
+  }
+  .toast.show { opacity: 1; }
+  .empty { color: var(--muted); font-size: 13px; text-align: center; padding: 24px 8px; }
+  .backup-list { font-size: 11px; color: var(--muted); max-height: 110px; overflow-y: auto; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-dot"></span>
+    <span>LumiCore Studio</span>
+  </div>
+  <div class="btn-group">
+    <span id="pill-ws" class="pill">Connecting...</span>
+    <span id="pill-auth" class="pill">Auth: ...</span>
+    <span id="pill-people" class="pill live">People: 0</span>
+  </div>
+</header>
+
+<main>
+  <!-- Left column: Devices & Settings -->
+  <section style="display:flex;flex-direction:column;gap:16px;">
+    <div class="card">
+      <h2>Aqara Devices</h2>
+      <div id="device-list" class="device-list">
+        <div class="empty">Loading devices...</div>
+      </div>
+    </div>
+
+    <div class="card" id="settings-card" style="display:none;">
+      <h2>Device Controls</h2>
+      <div class="field-row">
+        <span>Sensitivity</span>
+        <select id="ctrl-sensitivity">
+          <option value="Low">Low</option>
+          <option value="Medium">Medium</option>
+          <option value="High">High</option>
+        </select>
+      </div>
+      <div class="field-row">
+        <span>Approach Distance</span>
+        <select id="ctrl-approach">
+          <option value="Far">Far</option>
+          <option value="Middle">Middle</option>
+          <option value="Close">Close</option>
+        </select>
+      </div>
+      <div class="field-row">
+        <span>AI Person Detection</span>
+        <input type="checkbox" id="ctrl-ai" />
+      </div>
+      <div class="btn-group" style="margin-top:10px;">
+        <button id="btn-refresh">Refresh</button>
+        <button id="btn-ai-learn">AI Learning</button>
+        <button id="btn-backup">Backup Zones</button>
+      </div>
+      <div id="backup-list" class="backup-list"></div>
+    </div>
+  </section>
+
+  <!-- Center column: 16x20 Live Radar & Zone Painting Grid -->
+  <section class="card">
+    <div class="toolbar">
+      <div>
+        <strong id="active-title">Select an FP2 sensor</strong>
+        <div id="active-sub" style="font-size:12px;color:var(--muted);"></div>
+      </div>
+      <div class="btn-group">
+        <button id="tool-paint" class="active-tool">Paint Cells</button>
+        <button id="tool-erase">Erase Cells</button>
+        <button id="btn-live-lease">Stream Live Radar</button>
+      </div>
+    </div>
+
+    <div class="grid-wrap" id="grid-wrap">
+      <div class="sensor-badge">FP2 SENSOR</div>
+      <div class="grid" id="grid"></div>
+      <div class="overlay" id="overlay"></div>
+    </div>
+
+    <div class="legend">
+      <span><i class="swatch" style="background:rgba(56,189,248,0.55)"></i>Detection</span>
+      <span><i class="swatch" style="background:rgba(248,113,113,0.55)"></i>Interference</span>
+      <span><i class="swatch" style="background:rgba(251,191,36,0.55)"></i>Entrance</span>
+      <span><i class="swatch" style="background:rgba(148,163,184,0.45)"></i>Edge</span>
+      <span><i class="swatch" style="background:var(--teal);border-radius:50%"></i>Live Person</span>
+    </div>
+  </section>
+
+  <!-- Right column: Zone List & Editor -->
+  <section class="card">
+    <div class="toolbar" style="margin-bottom:8px;">
+      <h2 style="margin:0;">Zones (16×20)</h2>
+      <button id="btn-new-zone" class="primary">+ New Zone</button>
+    </div>
+
+    <div id="zone-list" class="zone-list">
+      <div class="empty">No zones loaded.</div>
+    </div>
+
+    <div id="zone-editor" style="display:none;border-top:1px solid var(--border);padding-top:12px;">
+      <h2 id="editor-heading">Edit Zone</h2>
+      <div class="field">
+        <label for="ed-name">Zone Name</label>
+        <input type="text" id="ed-name" placeholder="e.g. Desk, Couch, Cat Desk" />
+      </div>
+      <div class="field-row">
+        <span>Region Type</span>
+        <span id="ed-type" class="pill">Detection</span>
+      </div>
+      <div class="field-row" id="ed-sens-row">
+        <span>Zone Sensitivity</span>
+        <select id="ed-sens">
+          <option value="1">1 (Low)</option>
+          <option value="2">2 (Medium)</option>
+          <option value="3">3 (High)</option>
+        </select>
+      </div>
+      <div class="field-row">
+        <span>Selected Cells</span>
+        <strong id="ed-count">0</strong>
+      </div>
+      <p style="font-size:12px;color:var(--muted);margin:6px 0 10px;">
+        Click or drag on the 16×20 grid to paint or erase cells for this zone. LumiCore automatically backs up your zones before every save.
+      </p>
+      <div class="btn-group">
+        <button id="btn-save-zone" class="primary">Save Zone to FP2</button>
+        <button id="btn-cancel-zone">Cancel</button>
+        <button id="btn-delete-zone" class="danger" style="display:none;">Delete</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  const DETECTION_COLORS = [
+    "rgba(56,189,248,0.45)", "rgba(45,212,191,0.45)", "rgba(129,140,248,0.45)",
+    "rgba(167,139,250,0.45)", "rgba(52,211,153,0.45)", "rgba(244,114,182,0.45)",
+    "rgba(96,165,250,0.45)", "rgba(34,211,238,0.45)"
+  ];
+  const REGION_NAMES = { 0: "Detection", 1: "Interference", 2: "Entrance", 3: "Edge" };
+
+  let hub = null;
+  let activeDid = null;
+  let editingZone = null; // { ...zone, isNew, blocks: Set<number> }
+  let toolMode = "paint"; // "paint" | "erase"
+  let dragging = false;
+  let leaseTimer = null;
+  let streamingLeaseDid = null;
+
+  const $ = (id) => document.getElementById(id);
+  const apiUrl = (path) => new URL(path.replace(/^\//, ""), window.location.href).toString();
+
+  function toast(msg, isErr = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.style.borderColor = isErr ? "var(--danger)" : "var(--accent)";
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove("show"), 3200);
+  }
+
+  async function api(method, path, body) {
+    const res = await fetch(apiUrl(path), {
+      method,
+      headers: body !== undefined ? { "Content-Type": "application/json" } : {},
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function zoneColor(z, idx) {
+    if (z.regionType === 1) return "rgba(248,113,113,0.48)";
+    if (z.regionType === 2) return "rgba(251,191,36,0.48)";
+    if (z.regionType === 3) return "rgba(148,163,184,0.36)";
+    return DETECTION_COLORS[(z.colorId || idx) % DETECTION_COLORS.length];
+  }
+
+  function buildGridDOM() {
+    const grid = $("grid");
+    grid.innerHTML = "";
+    for (let row = 0; row < 20; row++) {
+      for (let col = 0; col < 16; col++) {
+        const block = row * 16 + col + 1;
+        const cell = document.createElement("div");
+        cell.className = "cell";
+        cell.dataset.block = String(block);
+        cell.addEventListener("pointerdown", (e) => {
+          if (!editingZone) return;
+          e.preventDefault();
+          dragging = true;
+          applyCellEdit(block);
+        });
+        cell.addEventListener("pointerenter", () => {
+          if (dragging && editingZone) applyCellEdit(block);
+        });
+        grid.appendChild(cell);
+      }
+    }
+    window.addEventListener("pointerup", () => { dragging = false; });
+  }
+
+  function applyCellEdit(block) {
+    if (!editingZone) return;
+    if (toolMode === "paint") editingZone.blocks.add(block);
+    else editingZone.blocks.delete(block);
+    $("ed-count").textContent = String(editingZone.blocks.size);
+    renderGrid();
+  }
+
+  function renderHeader() {
+    if (!hub) return;
+    const signedIn = hub.session && hub.session.signed_in;
+    const pa = $("pill-auth");
+    pa.textContent = signedIn ? `Aqara: ${hub.session.country || "OK"}` : "Not signed in";
+    pa.className = "pill " + (signedIn ? "ok" : "err");
+    $("pill-people").textContent = `Total People: ${hub.total_people_count || 0}`;
+  }
+
+  function renderDevices() {
+    const list = $("device-list");
+    const devs = Object.values((hub && hub.devices) || {});
+    if (!devs.length) {
+      list.innerHTML = '<div class="empty">No Aqara devices registered yet. Wait a moment for Home Assistant to sync your devices.</div>';
+      return;
+    }
+    if (!activeDid || !hub.devices[activeDid]) {
+      activeDid = devs[0].meta.did;
+    }
+    list.innerHTML = "";
+    devs.sort((a, b) => (a.meta.name || "").localeCompare(b.meta.name || ""));
+    for (const d of devs) {
+      const div = document.createElement("div");
+      div.className = "device-item" + (d.meta.did === activeDid ? " active" : "");
+      div.innerHTML = `
+        <div class="device-title">${esc(d.meta.name || d.meta.did)}</div>
+        <div class="device-meta">
+          <span>${esc(d.meta.area || d.meta.model || d.meta.driver)}</span>
+          <span>People: <strong>${d.tracking.people_count}</strong> · ${esc(d.tracking.cloud_status || "idle")}</span>
+        </div>`;
+      div.onclick = () => selectDevice(d.meta.did);
+      list.appendChild(div);
+    }
+    renderActiveDevice();
+  }
+
+  function selectDevice(did) {
+    if (did === activeDid) return;
+    if (streamingLeaseDid && streamingLeaseDid !== did) stopViewerLease();
+    activeDid = did;
+    editingZone = null;
+    renderDevices();
+  }
+
+  function activeDevice() {
+    return hub && activeDid ? hub.devices[activeDid] : null;
+  }
+
+  function renderActiveDevice() {
+    const dev = activeDevice();
+    if (!dev) return;
+    $("settings-card").style.display = "block";
+    $("active-title").textContent = dev.meta.name || dev.meta.did;
+    $("active-sub").textContent = `${dev.meta.model || "FP2"} · ${dev.meta.did} · Status: ${dev.tracking.cloud_status} · People: ${dev.tracking.people_count} (raw: ${dev.tracking.raw_target_count})`;
+
+    if (dev.values.sensitivity) $("ctrl-sensitivity").value = dev.values.sensitivity;
+    if (dev.values.approach_distance) $("ctrl-approach").value = dev.values.approach_distance;
+    $("ctrl-ai").checked = Boolean(dev.values.ai_detection);
+
+    const bl = $("backup-list");
+    const backups = dev.backups || [];
+    bl.innerHTML = backups.length
+      ? `<strong>Saved Backups (${backups.length}):</strong><br>` + backups.slice(0, 6).map(esc).join("<br>")
+      : "No zone backups yet.";
+
+    $("btn-live-lease").textContent = streamingLeaseDid === activeDid ? "Stop Live Stream" : "Stream Live Radar";
+    $("btn-live-lease").className = streamingLeaseDid === activeDid ? "active-tool" : "";
+
+    renderZones();
+    renderGrid();
+  }
+
+  function renderZones() {
+    const dev = activeDevice();
+    const list = $("zone-list");
+    const zones = (dev && dev.zones) || [];
+    if (!zones.length) {
+      list.innerHTML = '<div class="empty">No zones loaded. Click Refresh to fetch from Aqara Cloud.</div>';
+    } else {
+      list.innerHTML = "";
+      zones.forEach((z, idx) => {
+        const row = document.createElement("div");
+        const isEditing = editingZone && !editingZone.isNew && editingZone.rangeId === z.rangeId;
+        row.className = "zone-row" + (isEditing ? " active" : "");
+        row.innerHTML = `
+          <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <i class="swatch" style="background:${zoneColor(z, idx)}"></i>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(z.name || REGION_NAMES[z.regionType] || "Zone")}</span>
+          </span>
+          <span style="font-size:11px;color:var(--muted);flex-shrink:0;">${REGION_NAMES[z.regionType] || ""} (${(z.blockList || []).length})</span>`;
+        row.onclick = () => startEditZone(z);
+        list.appendChild(row);
+      });
+    }
+
+    const ed = $("zone-editor");
+    if (!editingZone) {
+      ed.style.display = "none";
+      return;
+    }
+    ed.style.display = "block";
+    $("editor-heading").textContent = editingZone.isNew ? "New Detection Zone" : `Edit: ${editingZone.name || "Zone"}`;
+    $("ed-name").value = editingZone.name || "";
+    $("ed-type").textContent = REGION_NAMES[editingZone.regionType] || String(editingZone.regionType);
+    $("ed-sens-row").style.display = editingZone.regionType === 0 ? "flex" : "none";
+    $("ed-sens").value = String(editingZone.sensitivity || 2);
+    $("ed-count").textContent = String(editingZone.blocks.size);
+    $("btn-delete-zone").style.display = !editingZone.isNew && editingZone.regionType === 0 ? "inline-block" : "none";
+  }
+
+  function startEditZone(z) {
+    editingZone = {
+      ...z,
+      isNew: false,
+      blocks: new Set(z.blockList || []),
+    };
+    renderZones();
+    renderGrid();
+  }
+
+  function startNewZone() {
+    const dev = activeDevice();
+    if (!dev) return;
+    editingZone = {
+      deviceId: dev.meta.did,
+      name: "",
+      regionType: 0,
+      colorId: Math.floor(Math.random() * 8) + 1,
+      sensitivity: 2,
+      rangeId: 0,
+      isNew: true,
+      blocks: new Set(),
+    };
+    renderZones();
+    renderGrid();
+  }
+
+  function renderGrid() {
+    const dev = activeDevice();
+    const cells = $("grid").children;
+    const overlay = $("overlay");
+    overlay.innerHTML = "";
+    for (let i = 0; i < cells.length; i++) {
+      cells[i].style.background = "";
+      cells[i].classList.remove("selected-edit");
+    }
+    if (!dev) return;
+
+    const zones = dev.zones || [];
+    // Paint non-edited zones first (edge -> interference -> entrance -> detection)
+    const ordered = [...zones].sort((a, b) => b.regionType - a.regionType);
+    ordered.forEach((z, idx) => {
+      if (editingZone && !editingZone.isNew && editingZone.rangeId === z.rangeId) return;
+      const col = zoneColor(z, idx);
+      for (const b of (z.blockList || [])) {
+        if (b >= 1 && b <= 320) cells[b - 1].style.background = col;
+      }
+      if (z.regionType === 0 && z.name && z.blockList && z.blockList.length) {
+        let sumC = 0, sumR = 0;
+        for (const b of z.blockList) {
+          sumC += ((b - 1) % 16) + 0.5;
+          sumR += Math.floor((b - 1) / 16) + 0.5;
+        }
+        const lbl = document.createElement("div");
+        lbl.className = "zone-label";
+        lbl.textContent = z.name;
+        lbl.style.left = `${(sumC / z.blockList.length / 16) * 100}%`;
+        lbl.style.top = `${(sumR / z.blockList.length / 20) * 100}%`;
+        overlay.appendChild(lbl);
+      }
+    });
+
+    // Paint currently edited zone on top with bright border
+    if (editingZone) {
+      const col = zoneColor(editingZone, 0);
+      for (const b of editingZone.blocks) {
+        if (b >= 1 && b <= 320) {
+          cells[b - 1].style.background = col;
+          cells[b - 1].classList.add("selected-edit");
+        }
+      }
+    }
+
+    // Plot live clustered person dots
+    for (const cl of (dev.tracking && dev.tracking.clusters) || []) {
+      const dot = document.createElement("div");
+      dot.className = "target-dot";
+      dot.style.left = `${(cl.col / 16) * 100}%`;
+      dot.style.top = `${(cl.row / 20) * 100}%`;
+      overlay.appendChild(dot);
+    }
+  }
+
+  async function startViewerLease(did) {
+    streamingLeaseDid = did;
+    const renew = () => api("POST", `api/v1/devices/${did}/lease`, { viewer_id: "webui", seconds: 75 }).catch(() => {});
+    await renew();
+    clearInterval(leaseTimer);
+    leaseTimer = setInterval(renew, 45000);
+    renderActiveDevice();
+    toast("Live radar streaming enabled for this room");
+  }
+
+  async function stopViewerLease() {
+    const did = streamingLeaseDid;
+    streamingLeaseDid = null;
+    clearInterval(leaseTimer);
+    leaseTimer = null;
+    if (did) {
+      await api("POST", `api/v1/devices/${did}/lease`, { viewer_id: "webui", release: true }).catch(() => {});
+    }
+    renderActiveDevice();
+  }
+
+  function connectWS() {
+    const wsUrl = new URL("api/v1/ws", window.location.href);
+    wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(wsUrl.toString());
+    ws.onopen = () => {
+      $("pill-ws").textContent = "Connected";
+      $("pill-ws").className = "pill ok";
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "snapshot" && msg.hub) {
+          hub = msg.hub;
+          renderHeader();
+          renderDevices();
+        } else if (msg.type === "device_updated" && msg.device && hub) {
+          hub.devices[msg.device.meta.did] = msg.device;
+          if (typeof msg.total_people_count === "number") hub.total_people_count = msg.total_people_count;
+          renderHeader();
+          renderDevices();
+        }
+      } catch (_) {}
+    };
+    ws.onclose = () => {
+      $("pill-ws").textContent = "Reconnecting...";
+      $("pill-ws").className = "pill err";
+      setTimeout(connectWS, 2500);
+    };
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  // Event wiring
+  $("tool-paint").onclick = () => {
+    toolMode = "paint";
+    $("tool-paint").className = "active-tool";
+    $("tool-erase").className = "";
+  };
+  $("tool-erase").onclick = () => {
+    toolMode = "erase";
+    $("tool-erase").className = "active-tool";
+    $("tool-paint").className = "";
+  };
+  $("btn-live-lease").onclick = () => {
+    if (!activeDid) return;
+    if (streamingLeaseDid === activeDid) stopViewerLease();
+    else startViewerLease(activeDid);
+  };
+  $("btn-new-zone").onclick = startNewZone;
+  $("btn-cancel-zone").onclick = () => { editingZone = null; renderZones(); renderGrid(); };
+
+  $("btn-save-zone").onclick = async () => {
+    if (!editingZone || !activeDid) return;
+    const blocks = Array.from(editingZone.blocks).sort((a, b) => a - b);
+    const name = $("ed-name").value.trim();
+    if (!name) return toast("Please enter a zone name", true);
+    if (!blocks.length) return toast("Paint at least one cell on the grid", true);
+    const zone = {
+      deviceId: activeDid,
+      name,
+      regionType: editingZone.regionType,
+      colorId: editingZone.colorId || 1,
+      rangeId: editingZone.isNew ? 0 : editingZone.rangeId,
+      sensitivity: Number($("ed-sens").value) || 2,
+      blockList: blocks,
+      tagId: editingZone.tagId || "",
+      tagName: editingZone.tagName || "",
+    };
+    try {
+      await api("POST", `api/v1/devices/${activeDid}/zones`, { zone, is_new: editingZone.isNew });
+      editingZone = null;
+      toast("Zone saved to FP2 (backup created automatically)");
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
+
+  $("btn-delete-zone").onclick = async () => {
+    if (!editingZone || editingZone.isNew || !activeDid) return;
+    if (!confirm(`Delete zone "${editingZone.name}"? A backup will be saved first.`)) return;
+    try {
+      await api("DELETE", `api/v1/devices/${activeDid}/zones/${editingZone.rangeId}`);
+      editingZone = null;
+      toast("Zone deleted");
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
+
+  $("ctrl-sensitivity").onchange = async (e) => {
+    if (!activeDid) return;
+    try {
+      await api("POST", `api/v1/devices/${activeDid}/command`, { command: "set_sensitivity", payload: { option: e.target.value } });
+      toast(`Sensitivity set to ${e.target.value}`);
+    } catch (err) { toast(err.message, true); }
+  };
+  $("ctrl-approach").onchange = async (e) => {
+    if (!activeDid) return;
+    try {
+      await api("POST", `api/v1/devices/${activeDid}/command`, { command: "set_approach_distance", payload: { option: e.target.value } });
+      toast(`Approach distance set to ${e.target.value}`);
+    } catch (err) { toast(err.message, true); }
+  };
+  $("ctrl-ai").onchange = async (e) => {
+    if (!activeDid) return;
+    try {
+      await api("POST", `api/v1/devices/${activeDid}/command`, { command: "set_ai_detection", payload: { value: e.target.checked } });
+      toast(`AI Person Detection ${e.target.checked ? "enabled" : "disabled"}`);
+    } catch (err) { toast(err.message, true); }
+  };
+  $("btn-refresh").onclick = async () => {
+    if (!activeDid) return;
+    try {
+      await api("POST", `api/v1/devices/${activeDid}/refresh`);
+      toast("Refreshed from Aqara Cloud");
+    } catch (err) { toast(err.message, true); }
+  };
+  $("btn-ai-learn").onclick = async () => {
+    if (!activeDid) return;
+    try {
+      await api("POST", `api/v1/devices/${activeDid}/command`, { command: "start_ai_learning" });
+      toast("AI Learning started (leave the room empty for ~30s)");
+    } catch (err) { toast(err.message, true); }
+  };
+  $("btn-backup").onclick = async () => {
+    if (!activeDid) return;
+    try {
+      const r = await api("POST", `api/v1/devices/${activeDid}/zones/backup`);
+      toast(`Saved backup ${r.backup}`);
+    } catch (err) { toast(err.message, true); }
+  };
+
+  window.addEventListener("beforeunload", () => {
+    if (streamingLeaseDid) {
+      navigator.sendBeacon(
+        apiUrl(`api/v1/devices/${streamingLeaseDid}/lease`),
+        new Blob([JSON.stringify({ viewer_id: "webui", release: true })], { type: "application/json" })
+      );
+    }
+  });
+
+  buildGridDOM();
+  connectWS();
+})();
+</script>
+</body>
+</html>

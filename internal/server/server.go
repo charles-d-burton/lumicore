@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,9 @@ import (
 	"github.com/charles-d-burton/lumicore/internal/tracker"
 	"github.com/charles-d-burton/lumicore/internal/ws"
 )
+
+//go:embed ui/index.html
+var webUIHTML []byte
 
 // DeviceMeta describes one Aqara device discovered via HomeKit/Matter/Zigbee or manual config.
 type DeviceMeta struct {
@@ -348,6 +353,7 @@ func (s *Server) removeWSClient(c *ws.Conn) {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/drivers", s.handleListDrivers)
 	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
@@ -359,6 +365,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/devices/{did}/lease", s.handleViewerLease)
 	mux.HandleFunc("POST /api/v1/devices/{did}/refresh", s.handleRefreshDevice)
 	mux.HandleFunc("POST /api/v1/devices/{did}/command", s.handleDeviceCommand)
+	mux.HandleFunc("POST /api/v1/devices/{did}/zones", s.handleSaveZone)
+	mux.HandleFunc("DELETE /api/v1/devices/{did}/zones/{range_id}", s.handleDeleteZone)
 	mux.HandleFunc("POST /api/v1/devices/{did}/zones/backup", s.handleBackupZones)
 	mux.HandleFunc("POST /api/v1/config", s.handleUpdateConfig)
 	mux.HandleFunc("GET /api/v1/ws", s.handleWS)
@@ -366,12 +374,19 @@ func (s *Server) Handler() http.Handler {
 	return s.authMiddleware(mux)
 }
 
+func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(webUIHTML)
+}
+
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	if s.apiToken == "" {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/health" {
+		if r.URL.Path == "/" || r.URL.Path == "/api/v1/health" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -569,13 +584,7 @@ func (s *Server) handleDeviceCommand(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ds)
 }
 
-func (s *Server) handleBackupZones(w http.ResponseWriter, r *http.Request) {
-	did := r.PathValue("did")
-	zones, err := s.cloud.ListZones(r.Context(), did)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		return
-	}
+func (s *Server) backupDirFor(did string) string {
 	s.mu.RLock()
 	meta := s.devices[did]
 	s.mu.RUnlock()
@@ -583,8 +592,81 @@ func (s *Server) handleBackupZones(w http.ResponseWriter, r *http.Request) {
 	if meta != nil && meta.Serial != "" {
 		folder = strings.ToLower(meta.Serial)
 	}
-	dir := filepath.Join(s.stateDir, "backups", folder)
-	name, err := aqara.WriteBackup(dir, zones, time.Now(), "manual")
+	return filepath.Join(s.stateDir, "backups", folder)
+}
+
+func (s *Server) autoBackupZones(ctx context.Context, did, reason string) {
+	zones, err := s.cloud.ListZones(ctx, did)
+	if err != nil || len(zones) == 0 {
+		return
+	}
+	_, _ = aqara.WriteBackup(s.backupDirFor(did), zones, time.Now(), reason)
+}
+
+func (s *Server) handleSaveZone(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	var req struct {
+		Zone  aqara.Zone `json:"zone"`
+		IsNew bool       `json:"is_new"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	req.Zone.DeviceID = did
+	if err := aqara.ValidateZone(req.Zone, did, req.IsNew); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.autoBackupZones(r.Context(), did, "pre_zone_save")
+	if err := s.cloud.SetZone(r.Context(), did, req.Zone, req.IsNew); err != nil {
+		status := http.StatusBadGateway
+		if errors.Is(err, aqara.ErrAuth) {
+			status = http.StatusUnauthorized
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	ds, err := s.RefreshDevice(r.Context(), did)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "refresh_error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, ds)
+}
+
+func (s *Server) handleDeleteZone(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	rangeID, err := strconv.Atoi(r.PathValue("range_id"))
+	if err != nil || rangeID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid range_id"})
+		return
+	}
+	s.autoBackupZones(r.Context(), did, "pre_zone_delete")
+	if err := s.cloud.DeleteZones(r.Context(), did, []int{rangeID}); err != nil {
+		status := http.StatusBadGateway
+		if errors.Is(err, aqara.ErrAuth) {
+			status = http.StatusUnauthorized
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	ds, err := s.RefreshDevice(r.Context(), did)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "refresh_error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, ds)
+}
+
+func (s *Server) handleBackupZones(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	zones, err := s.cloud.ListZones(r.Context(), did)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	name, err := aqara.WriteBackup(s.backupDirFor(did), zones, time.Now(), "manual")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

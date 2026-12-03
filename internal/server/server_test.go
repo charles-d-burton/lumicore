@@ -45,9 +45,13 @@ func TestServerDriversAuthCommandsAndWebSocket(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
 				"result": []aqara.Zone{
-					{DeviceID: did, Name: "Desk", RegionType: aqara.RegionDetection, BlockList: []int{9}, Sensitivity: 2},
+					{DeviceID: did, RangeID: 1, Name: "Desk", RegionType: aqara.RegionDetection, BlockList: []int{9}, Sensitivity: 2},
 				},
 			})
+		case "/devex/radar/range/set":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "result": map[string]any{}})
+		case "/devex/radar/range/del":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "result": map[string]any{}})
 		case "/res/write":
 			var body struct {
 				Data map[string]string `json:"data"`
@@ -79,8 +83,14 @@ func TestServerDriversAuthCommandsAndWebSocket(t *testing.T) {
 	httpSrv := httptest.NewServer(srv.Handler())
 	defer httpSrv.Close()
 
-	// 1. Health endpoint is open without Bearer token
-	resp, err := http.Get(httpSrv.URL + "/api/v1/health")
+	// 1. Embedded Web UI and Health endpoint are open without Bearer token
+	resp, err := http.Get(httpSrv.URL + "/")
+	if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("web ui failed: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	resp, err = http.Get(httpSrv.URL + "/api/v1/health")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("health failed: resp=%v err=%v", resp, err)
 	}
@@ -143,12 +153,33 @@ func TestServerDriversAuthCommandsAndWebSocket(t *testing.T) {
 		t.Fatalf("command set_sensitivity failed: status=%d state=%+v", resp.StatusCode, ds)
 	}
 
-	// 5. Execute backup_zones command
+	// 5. Execute backup_zones, save zone, and delete zone endpoints
 	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/command", map[string]any{
 		"command": "backup_zones",
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("backup_zones failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/zones", map[string]any{
+		"is_new": true,
+		"zone": map[string]any{
+			"name":        "Couch",
+			"regionType":  0,
+			"colorId":     2,
+			"sensitivity": 2,
+			"blockList":   []int{20, 21},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save zone failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = authedReq(http.MethodDelete, "/api/v1/devices/"+did+"/zones/1", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete zone failed: %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 

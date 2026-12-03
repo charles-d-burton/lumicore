@@ -1,7 +1,7 @@
 name: LumiCore
 slug: lumicore
-version: "0.1.0"
-description: Extensible cross-platform Go sidecar for Aqara devices — unlocks FP2 multi-person tracking, cloud settings, and zone backups alongside local HomeKit/Matter.
+version: "0.2.0"
+description: Extensible cross-platform Go sidecar for Aqara devices — unlocks FP2 multi-person tracking, interactive 16x20 zone editor, cloud settings, and zone backups alongside local HomeKit/Matter.
 url: https://github.com/charles-d-burton/lumicore
 image: ghcr.io/charles-d-burton/lumicore
 arch:
@@ -11,6 +11,10 @@ arch:
 startup: services
 boot: auto
 init: false
+ingress: true
+ingress_port: 8765
+panel_icon: mdi:radar
+panel_title: LumiCore
 watchdog: http://[HOST]:[PORT:8765]/api/v1/health
 ports:
   8765/tcp: 8765
