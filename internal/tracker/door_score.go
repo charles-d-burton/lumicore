@@ -17,13 +17,41 @@ func (st *doorState) blockScore(did string, d *persistedDeviceDoors, b int, outs
 	if raw <= 0 {
 		return 0
 	}
-	if dwell := d.DwellSeconds[b]; dwell > 5.0 {
-		raw *= math.Max(0.15, 1.0-(dwell/doorMaxDwellSec)*0.85)
+	perim := st.isPerimeterBlock(did, d, b, outside)
+	dwell := d.DwellSeconds[b]
+	if dwell >= doorMaxDwellSec && !st.isExplicitEntrance(did, b) {
+		if !perim {
+			return 0
+		}
+		if dwell >= doorRecordMaxDwellSec && d.HandoffHits[b] == 0 {
+			return 0
+		}
+		if raw < 6 || raw*12.0 < dwell {
+			return 0
+		}
 	}
-	if st.isPerimeterBlock(did, d, b, outside) {
+	if dwell > 10.0 {
+		raw *= math.Max(0.40, 1.0-(dwell/doorRecordMaxDwellSec)*0.60)
+	}
+	if perim {
 		raw *= 1.4
 	}
 	return int(math.Round(raw))
+}
+
+func (st *doorState) healDoorwayDwell(did string, d *persistedDeviceDoors, b int) {
+	if d == nil || d.DwellSeconds[b] <= 0 {
+		return
+	}
+	if !st.isPerimeterBlock(did, d, b, nil) {
+		return
+	}
+	next := d.DwellSeconds[b] - doorWalkDwellHealSec
+	if next <= 0 {
+		delete(d.DwellSeconds, b)
+	} else {
+		d.DwellSeconds[b] = next
+	}
 }
 
 func (st *doorState) isPerimeterBlock(did string, d *persistedDeviceDoors, b int, outside map[int]bool) bool {
@@ -69,6 +97,9 @@ func (st *doorState) isDoorBlock(did string, block int, entranceBlocks map[int]s
 	outside, interiorObstacles := st.layoutGeometry(did, d)
 	// Prevent a nearby doorway's 3x3 halo from classifying zone-interior or furniture cells as doors.
 	if st.isDoorCandidateDisqualified(did, d, block, interiorObstacles) {
+		return false
+	}
+	if d.DwellSeconds[block] >= doorMaxDwellSec && st.blockScore(did, d, block, outside, interiorObstacles) < 5 {
 		return false
 	}
 	row := (block - 1) / aqara.GridColumns
@@ -166,7 +197,7 @@ func (st *doorState) computeDoorReport(did string) DoorReport {
 
 	if maxScore < 3 {
 		for b := range heatmap {
-			if d.DwellSeconds[b] >= 5.0 && !st.isExplicitEntrance(did, b) {
+			if d.DwellSeconds[b] >= doorDwellHeatmapMinSec && !st.isExplicitEntrance(did, b) {
 				delete(heatmap, b)
 			}
 		}
@@ -267,12 +298,12 @@ func (st *doorState) computeDoorReport(did string) DoorReport {
 			suggestedBlocks[b] = struct{}{}
 		}
 	}
-	// Omit non-suggested cells with >= 5s dwell so door and furniture heatmaps never overlap.
+	// Omit non-suggested cells with >= doorDwellHeatmapMinSec dwell so door and furniture heatmaps never overlap.
 	for b := range heatmap {
 		if _, ok := suggestedBlocks[b]; ok {
 			continue
 		}
-		if d.DwellSeconds[b] >= 5.0 && !st.isExplicitEntrance(did, b) {
+		if d.DwellSeconds[b] >= doorDwellHeatmapMinSec && !st.isExplicitEntrance(did, b) {
 			delete(heatmap, b)
 		}
 	}

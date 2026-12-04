@@ -20,12 +20,16 @@ const (
 	doorStreamWarmup      = 4 * time.Second
 	doorMotionWindow      = 5 * time.Second
 	doorMinEndpointTravel = 1.4
-	doorStationaryRadius  = 0.9
-	doorMaxDwellSec       = 25.0
-	doorDwellCapSec       = 300.0
-	doorHitCap            = 100
-	doorVisitedCap        = 1000
-	doorDwellDecayStepSec = 5.0
+	doorStationaryRadius      = 0.9
+	doorStationaryMinDuration = 12 * time.Second
+	doorMaxDwellSec           = 45.0
+	doorRecordMaxDwellSec     = 180.0
+	doorDwellCapSec           = 300.0
+	doorHitCap                = 100
+	doorVisitedCap            = 1000
+	doorDwellDecayStepSec     = 20.0
+	doorWalkDwellHealSec      = 10.0
+	doorDwellHeatmapMinSec    = 15.0
 )
 
 // SuggestedDoor is a clustered doorway learned from walking entries, exits, and handoffs.
@@ -121,7 +125,7 @@ type doorState struct {
 	streamStartAt      map[string]time.Time
 	edgeBlocks         map[string]map[int]struct{}
 	interfBlocks       map[string]map[int]struct{}
-	detectionBlocks    map[string]map[int]struct{}
+	detectionZones     map[string][]map[int]struct{}
 	zoneInteriorBlocks map[string]map[int]struct{}
 	doorZoneNames      map[string]map[int]string
 	tracks             map[string]map[int]*activeTrack
@@ -152,7 +156,7 @@ func NewDoorLearner(filePath string) *DoorLearner {
 		streamStartAt:      make(map[string]time.Time),
 		edgeBlocks:         make(map[string]map[int]struct{}),
 		interfBlocks:       make(map[string]map[int]struct{}),
-		detectionBlocks:    make(map[string]map[int]struct{}),
+		detectionZones:     make(map[string][]map[int]struct{}),
 		zoneInteriorBlocks: make(map[string]map[int]struct{}),
 		doorZoneNames:      make(map[string]map[int]string),
 		tracks:             make(map[string]map[int]*activeTrack),
@@ -227,16 +231,27 @@ func (dl *DoorLearner) SetZones(did string, zones []aqara.Zone) {
 	zm := aqara.BuildZoneMap(zones)
 	edges := maps.Clone(zm.EdgeBlocks)
 	interf := maps.Clone(zm.InterfBlocks)
-	det := make(map[int]struct{}, len(zm.DetectionByBlock))
-	for b := range zm.DetectionByBlock {
-		det[b] = struct{}{}
+	var detZones []map[int]struct{}
+	for _, z := range zones {
+		if z.RegionType != aqara.RegionDetection || len(z.BlockList) == 0 {
+			continue
+		}
+		zb := make(map[int]struct{}, len(z.BlockList))
+		for _, b := range z.BlockList {
+			if b >= 1 && b <= aqara.GridBlockCount {
+				zb[b] = struct{}{}
+			}
+		}
+		if len(zb) > 0 {
+			detZones = append(detZones, zb)
+		}
 	}
 	zonesCopy := slices.Clone(zones)
 	dl.store.Do(func(st *doorState) bool {
 		st.edgeBlocks[did] = edges
 		st.interfBlocks[did] = interf
 		st.setEntranceZones(did, zonesCopy)
-		st.detectionBlocks[did] = det
+		st.detectionZones[did] = detZones
 		st.recomputeZoneInterior(did)
 		st.markDirtyDevice(did)
 		return true
@@ -272,8 +287,8 @@ func (st *doorState) markDirtyDevice(did string) {
 }
 
 func (st *doorState) recomputeZoneInterior(did string) {
-	det := st.detectionBlocks[did]
-	if len(det) == 0 {
+	detZones := st.detectionZones[did]
+	if len(detZones) == 0 {
 		delete(st.zoneInteriorBlocks, did)
 		return
 	}
@@ -281,47 +296,49 @@ func (st *doorState) recomputeZoneInterior(did string) {
 	interf := st.interfBlocks[did]
 	entr := st.doorZoneNames[did]
 	interior := make(map[int]struct{})
-	for b := range det {
-		if _, ok := edges[b]; ok {
-			continue
-		}
-		if _, ok := interf[b]; ok {
-			continue
-		}
-		if _, ok := entr[b]; ok {
-			continue
-		}
-		r := (b - 1) / aqara.GridColumns
-		c := (b - 1) % aqara.GridColumns
-		if r == 0 || r == aqara.GridRows-1 || c == 0 || c == aqara.GridColumns-1 {
-			continue
-		}
-		allInDetection := true
-		for _, off := range [][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
-			nb := aqara.BlockID(r+off[0], c+off[1])
-			if nb == 0 {
-				allInDetection = false
-				break
+	for _, det := range detZones {
+		for b := range det {
+			if _, ok := edges[b]; ok {
+				continue
 			}
-			if _, ok := edges[nb]; ok {
-				allInDetection = false
-				break
+			if _, ok := interf[b]; ok {
+				continue
 			}
-			if _, ok := interf[nb]; ok {
-				allInDetection = false
-				break
+			if _, ok := entr[b]; ok {
+				continue
 			}
-			if _, ok := entr[nb]; ok {
-				allInDetection = false
-				break
+			r := (b - 1) / aqara.GridColumns
+			c := (b - 1) % aqara.GridColumns
+			if r == 0 || r == aqara.GridRows-1 || c == 0 || c == aqara.GridColumns-1 {
+				continue
 			}
-			if _, ok := det[nb]; !ok {
-				allInDetection = false
-				break
+			allInSameZone := true
+			for _, off := range [][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
+				nb := aqara.BlockID(r+off[0], c+off[1])
+				if nb == 0 {
+					allInSameZone = false
+					break
+				}
+				if _, ok := edges[nb]; ok {
+					allInSameZone = false
+					break
+				}
+				if _, ok := interf[nb]; ok {
+					allInSameZone = false
+					break
+				}
+				if _, ok := entr[nb]; ok {
+					allInSameZone = false
+					break
+				}
+				if _, ok := det[nb]; !ok {
+					allInSameZone = false
+					break
+				}
 			}
-		}
-		if allInDetection {
-			interior[b] = struct{}{}
+			if allInSameZone {
+				interior[b] = struct{}{}
+			}
 		}
 	}
 	st.zoneInteriorBlocks[did] = interior
@@ -366,9 +383,6 @@ func (st *doorState) isDoorCandidateDisqualified(did string, d *persistedDeviceD
 		return false
 	}
 	if st.isZoneInterior(did, b) {
-		return true
-	}
-	if d != nil && d.DwellSeconds[b] >= doorMaxDwellSec {
 		return true
 	}
 	if interiorObstacles != nil && interiorObstacles[b] {

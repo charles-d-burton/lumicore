@@ -1,3 +1,11 @@
+## 0.7.1
+
+### Doorway Preservation & Release Sync
+- **Brief Doorway Pauses No Longer Erase Doors:** Raised stationary seating dwell onset from 3s to 12s and seating threshold from 25s to 45s so pausing in a doorway or FP2 exit lag never wipes doorway hits or converts a doorway into furniture.
+- **Self-Healing Perimeter Doorways:** Confirmed walking exits and cross-room handoffs gently decay stale dwell on perimeter doorway cells so previously blocked doors recover automatically without resetting learning.
+- **Inter-Zone Doorway Preservation:** Scoped zone-interior checks per detection zone so doorways on the boundary between two adjacent zones stay intact.
+- **Version-Sync CI & Binary Version Injection:** Enforced `config.yaml` / `manifest.json` / tag alignment in GitHub Actions and injected the release version into the compiled Go binary.
+
 ## 0.7.0
 
 ### Zone-Aware Doorway Discovery, Zero Furniture Overlap & Lock-Free Architecture

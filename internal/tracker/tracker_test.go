@@ -412,12 +412,12 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 	if len(beforeDecay.Heatmap) == 0 {
 		t.Fatalf("expected initial door heatmap hits before sitting")
 	}
-	// Sit on every heated cell for 30s -> active dwell erodes hits down to 0
+	// Sit on every heated cell for 90s -> sustained sitting dwell erodes hits down to 0
 	for b := range beforeDecay.Heatmap {
 		c := float64((b-1)%aqara.GridColumns) + 0.5
 		r := float64((b-1)/aqara.GridColumns) + 0.5
 		baseSit := t0.Add(10 * time.Second)
-		for sec := 0; sec <= 30; sec++ {
+		for sec := 0; sec <= 90; sec++ {
 			dlDecay.ObserveFrame(bedDID, baseSit.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{{ID: 99, TargetType: 0, Col: c, Row: r}}, nil)
 		}
 	}
@@ -462,9 +462,9 @@ func TestAutomaticFurnitureAndObstacleDetection(t *testing.T) {
 		}
 	}
 
-	// Sit stationary at a desk/chair cell (row 4, col 4) for 40 seconds
+	// Sit stationary at a desk/chair cell (row 4, col 4) for 70 seconds
 	sitBase := t0.Add(time.Duration(sec+5) * time.Second)
-	for i := 0; i <= 40; i++ {
+	for i := 0; i <= 70; i++ {
 		dl.ObserveFrame(did, sitBase.Add(time.Duration(i)*time.Second), []aqara.RawTarget{
 			{ID: 2, TargetType: 0, Col: 4.5, Row: 4.5},
 		}, nil)
@@ -683,14 +683,14 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 		dlLive.ObserveFrame(bedDID, base.Add(2*time.Second), []aqara.RawTarget{{ID: 10 + i, TargetType: 0, Col: 3.5, Row: 3.5}}, nil)
 		dlLive.ObserveFrame(bedDID, base.Add(5*time.Second), nil, nil)
 	}
-	// Sit stationary on adjacent cell (3.5, 4.5) = block 68 for 35 seconds -> becomes seating
+	// Sit stationary on adjacent cell (3.5, 4.5) = block 68 for 65 seconds -> becomes seating
 	sitStart := t0.Add(90 * time.Second)
-	for sec := 0; sec <= 35; sec++ {
+	for sec := 0; sec <= 65; sec++ {
 		dlLive.ObserveFrame(bedDID, sitStart.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{
 			{ID: 50, TargetType: 0, Col: 3.5, Row: 4.5},
 		}, nil)
 	}
-	if dp := dlLive.DoorPresence(bedDID, sitStart.Add(35*time.Second)); dp.InDoorZone {
+	if dp := dlLive.DoorPresence(bedDID, sitStart.Add(65*time.Second)); dp.InDoorZone {
 		t.Fatalf("seating cell adjacent to doorway should not trigger InDoorZone, got %+v", dp)
 	}
 	assertNoDoorFurnitureOverlap(t, dlLive.Snapshot(bedDID), dlLive.LayoutSnapshot(bedDID), nil)
@@ -737,6 +737,99 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 		t.Fatalf("expected enclosed table obstacle to be detected, got %+v", roomLayout)
 	}
 	assertNoDoorFurnitureOverlap(t, roomDoors, roomLayout, map[int]struct{}{explicitDoor: {}})
+
+	// 5. Brief doorway pauses (10-15s) must NOT erase a learned doorway or turn it into seating.
+	kitDID := "lumi1.54ef449885a6"
+	dlKit := tracker.NewDoorLearner("")
+	defer dlKit.Close()
+	kitEdge := make([]int, 0, 16)
+	for c := range aqara.GridColumns {
+		kitEdge = append(kitEdge, aqara.BlockID(15, c))
+	}
+	dlKit.SetZones(kitDID, []aqara.Zone{
+		{DeviceID: kitDID, RangeID: 103, Name: "Boundary", RegionType: aqara.RegionEdge, BlockList: kitEdge},
+	})
+	kitDoor := aqara.BlockID(14, 5) // block 230
+	// Two walks exiting at block 230
+	for i := range 2 {
+		b := t0.Add(time.Duration(i*15) * time.Second)
+		dlKit.ObserveFrame(kitDID, b, []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 5.5, Row: 10.5}}, nil)
+		dlKit.ObserveFrame(kitDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 5.5, Row: 14.5}}, nil)
+		dlKit.ObserveFrame(kitDID, b.Add(5*time.Second), nil, nil)
+	}
+	// Pause at the doorway 3 times for 10s each (opening door / brief chat / exit linger)
+	for p := range 3 {
+		pBase := t0.Add(time.Duration(40+p*20) * time.Second)
+		for s := 0; s <= 10; s++ {
+			dlKit.ObserveFrame(kitDID, pBase.Add(time.Duration(s)*time.Second), []aqara.RawTarget{{ID: 50 + p, TargetType: 0, Col: 5.5, Row: 14.5}}, nil)
+		}
+		dlKit.ObserveFrame(kitDID, pBase.Add(14*time.Second), nil, nil)
+	}
+	kitDoors := dlKit.Snapshot(kitDID)
+	kitLayout := dlKit.LayoutSnapshot(kitDID)
+	if kitDoors.Heatmap[kitDoor] < 3 || len(kitDoors.SuggestedDoors) == 0 {
+		t.Fatalf("brief doorway pauses should not erase kitchen doorway block %d, got %+v", kitDoor, kitDoors)
+	}
+	if len(kitLayout.Seating) != 0 {
+		t.Fatalf("brief doorway pauses should not create seating furniture, got %+v", kitLayout.Seating)
+	}
+	assertNoDoorFurnitureOverlap(t, kitDoors, kitLayout, nil)
+
+	// 6. Perimeter doorway with stale 51s dwell (Bedroom block 52) self-heals on walking exits
+	// and beats furniture instead of staying permanently banned.
+	stalePath := filepath.Join(t.TempDir(), "stale_doors.json")
+	staleJSON := `{
+		"lumi1.54ef449884d4": {
+			"dwell_seconds": {"52": 51, "82": 300, "83": 300, "84": 300},
+			"visited_blocks": {"52": 20, "82": 300, "83": 300, "84": 300},
+			"total_events": 3
+		}
+	}`
+	if err := os.WriteFile(stalePath, []byte(staleJSON), 0o600); err != nil {
+		t.Fatalf("stale seed write failed: %v", err)
+	}
+	dlHeal := tracker.NewDoorLearner(stalePath)
+	defer dlHeal.Close()
+	dlHeal.SetZones(bedDID, zones)
+	for i := range 3 {
+		b := t0.Add(time.Duration(i*15) * time.Second)
+		dlHeal.ObserveFrame(bedDID, b, []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 0.5, Row: 3.5}}, nil)
+		dlHeal.ObserveFrame(bedDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 3.5, Row: 3.5}}, nil)
+		dlHeal.ObserveFrame(bedDID, b.Add(5*time.Second), nil, nil)
+	}
+	healedDoors := dlHeal.Snapshot(bedDID)
+	healedLayout := dlHeal.LayoutSnapshot(bedDID)
+	found52 := false
+	for _, sd := range healedDoors.SuggestedDoors {
+		for _, blk := range sd.Blocks {
+			if blk == 52 {
+				found52 = true
+			}
+		}
+	}
+	if !found52 {
+		t.Fatalf("expected perimeter doorway block 52 to recover from stale 51s dwell, got %+v", healedDoors)
+	}
+	assertNoDoorFurnitureOverlap(t, healedDoors, healedLayout, nil)
+
+	// 7. Boundary between two adjacent detection zones (e.g., LivingArea block 22 next to Cat Desk block 23)
+	// must NOT be disqualified as zone-interior.
+	dlAdj := tracker.NewDoorLearner("")
+	defer dlAdj.Close()
+	dlAdj.SetZones(livDID, []aqara.Zone{
+		{DeviceID: livDID, RangeID: 1, Name: "LivingArea", RegionType: aqara.RegionDetection, BlockList: []int{5, 6, 21, 22, 37, 38}},
+		{DeviceID: livDID, RangeID: 2, Name: "Cat Desk", RegionType: aqara.RegionDetection, BlockList: []int{23, 24, 39, 40}},
+	})
+	for i := range 2 {
+		b := t0.Add(time.Duration(i*15) * time.Second)
+		dlAdj.ObserveFrame(livDID, b, []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 5.5, Row: 5.5}}, nil)
+		dlAdj.ObserveFrame(livDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 5.5, Row: 1.5}}, nil)
+		dlAdj.ObserveFrame(livDID, b.Add(5*time.Second), nil, nil)
+	}
+	adjSnap := dlAdj.Snapshot(livDID)
+	if adjSnap.Heatmap[22] == 0 {
+		t.Fatalf("expected inter-zone boundary doorway block 22 to score > 0, got %+v", adjSnap)
+	}
 }
 
 func assertNoDoorFurnitureOverlap(t *testing.T, doors tracker.DoorReport, layout tracker.LayoutReport, explicitDoors map[int]struct{}) {

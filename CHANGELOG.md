@@ -3,6 +3,15 @@
 All notable changes to **LumiCore** are documented in this file.
 *(The Home Assistant App changelog is also mirrored in [`lumicore/CHANGELOG.md`](lumicore/CHANGELOG.md) so Home Assistant Supervisor displays release notes directly in the Apps UI.)*
 
+## [0.7.1] - 2026-12-04
+
+### Fixed
+- **Doorway Preservation & Self-Healing Dwell:** Raised stationary dwell onset from 3s to 12s and seating threshold from 25s to 45s so brief doorway pauses and FP2 exit-lag no longer erase doorway hits or turn real doorways into seating furniture. Walking exits and cross-room handoffs on perimeter cells gently decay stale dwell so previously affected doorways self-heal automatically.
+- **Per-Zone Interior Check:** Scoped detection-zone interior filtering to individual zones so doorways sitting on the boundary between two adjacent detection zones stay intact.
+
+### Added
+- **CI Version-Sync Enforcement & `make release`:** Added `scripts/check-version.sh`, tag/version verification in GitHub Actions before publishing App images, Docker `VERSION` ldflags injection, and `make release VERSION=X.Y.Z` to bump, commit, tag, and push atomically.
+
 ## [0.7.0] - 2026-12-04
 
 ### Fixed

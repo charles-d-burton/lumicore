@@ -12,7 +12,7 @@ import (
 
 const (
 	furnitureMinVisitedRoomCells = 18
-	furnitureMinDwellSec         = 25.0
+	furnitureMinDwellSec         = doorMaxDwellSec
 )
 
 // FurnitureCluster represents a detected seating spot or enclosed solid obstacle.
@@ -113,7 +113,7 @@ func (st *doorState) computeLayoutReport(did string, doorRep DoorReport) LayoutR
 		if _, ok := doorBlocks[b]; ok {
 			continue
 		}
-		if sec >= 5.0 {
+		if sec >= doorDwellHeatmapMinSec {
 			dwellMap[b] = int(math.Round(sec))
 		}
 		if sec >= furnitureMinDwellSec {

@@ -102,15 +102,22 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 			dt := now.Sub(tr.lastAt).Seconds()
 			if dt > 0 && dt < 5.0 {
 				if math.Hypot(tgt.Col-tr.anchorCol, tgt.Row-tr.anchorRow) <= doorStationaryRadius {
-					if now.Sub(tr.anchorAt) >= 3*time.Second {
-						prevBucket := int(d.DwellSeconds[b] / doorDwellDecayStepSec)
-						d.DwellSeconds[b] = math.Min(doorDwellCapSec, d.DwellSeconds[b]+dt)
-						newBucket := int(d.DwellSeconds[b] / doorDwellDecayStepSec)
-						if newBucket > prevBucket {
-							steps := newBucket - prevBucket
-							decayHitMap(d.EntryHits, b, steps)
-							decayHitMap(d.ExitHits, b, steps)
-							decayHitMap(d.HandoffHits, b, steps)
+					if now.Sub(tr.anchorAt) >= doorStationaryMinDuration {
+						prev := d.DwellSeconds[b]
+						cur := math.Min(doorDwellCapSec, prev+dt)
+						d.DwellSeconds[b] = cur
+						if cur >= doorMaxDwellSec {
+							prevBucket := int(math.Max(0, prev-doorMaxDwellSec) / doorDwellDecayStepSec)
+							newBucket := int((cur - doorMaxDwellSec) / doorDwellDecayStepSec)
+							if prev < doorMaxDwellSec {
+								newBucket++
+							}
+							if newBucket > prevBucket {
+								steps := newBucket - prevBucket
+								decayHitMap(d.EntryHits, b, steps)
+								decayHitMap(d.ExitHits, b, steps)
+								decayHitMap(d.HandoffHits, b, steps)
+							}
 						}
 						st.dirty = true
 					}
@@ -237,11 +244,11 @@ func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, en
 
 	if tr.bornAfterWarm && tr.earlyTravel >= doorMinEndpointTravel {
 		entryBlock := st.projectEntryBlock(did, tr)
-		if !st.isDoorCandidateDisqualified(did, d, entryBlock, nil) {
+		if !st.isDoorCandidateDisqualified(did, d, entryBlock, nil) && d.DwellSeconds[entryBlock] < doorRecordMaxDwellSec {
 			addHitCapped(d.EntryHits, entryBlock, 1)
 			recorded = true
 		}
-		if entryBlock != tr.firstBlock && !st.isDoorCandidateDisqualified(did, d, tr.firstBlock, nil) {
+		if entryBlock != tr.firstBlock && !st.isDoorCandidateDisqualified(did, d, tr.firstBlock, nil) && d.DwellSeconds[tr.firstBlock] < doorRecordMaxDwellSec {
 			addHitCapped(d.EntryHits, tr.firstBlock, 1)
 			recorded = true
 		}
@@ -250,11 +257,12 @@ func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, en
 	exitTravel := tr.recentExitTravel()
 	if exitTravel >= doorMinEndpointTravel {
 		exitBlock := st.projectExitBlock(did, tr)
-		if !st.isDoorCandidateDisqualified(did, d, exitBlock, nil) {
+		if !st.isDoorCandidateDisqualified(did, d, exitBlock, nil) && d.DwellSeconds[exitBlock] < doorRecordMaxDwellSec {
 			addHitCapped(d.ExitHits, exitBlock, 2)
+			st.healDoorwayDwell(did, d, exitBlock)
 			recorded = true
 		}
-		if exitBlock != tr.lastBlock && !st.isDoorCandidateDisqualified(did, d, tr.lastBlock, nil) {
+		if exitBlock != tr.lastBlock && !st.isDoorCandidateDisqualified(did, d, tr.lastBlock, nil) && d.DwellSeconds[tr.lastBlock] < doorRecordMaxDwellSec {
 			addHitCapped(d.ExitHits, tr.lastBlock, 1)
 			recorded = true
 		}
@@ -393,8 +401,9 @@ func (st *doorState) matchCrossRoomEntry(entryDID string, entryBlock int, entryD
 		}
 		// Skip entry-block credit during warmup so late-join captures don't mark mid-room spawns as doors.
 		dIn := st.ensure(entryDID)
-		if bornAfterWarm && !st.isDoorCandidateDisqualified(entryDID, dIn, entryBlock, nil) {
+		if bornAfterWarm && !st.isDoorCandidateDisqualified(entryDID, dIn, entryBlock, nil) && dIn.DwellSeconds[entryBlock] < doorRecordMaxDwellSec {
 			addHitCapped(dIn.HandoffHits, entryBlock, 2)
+			st.healDoorwayDwell(entryDID, dIn, entryBlock)
 			if dIn.ConnectedRooms[entryBlock] == nil {
 				dIn.ConnectedRooms[entryBlock] = make(map[string]int)
 			}
@@ -404,8 +413,9 @@ func (st *doorState) matchCrossRoomEntry(entryDID string, entryBlock int, entryD
 		}
 
 		dOut := st.ensure(ex.did)
-		if !st.isDoorCandidateDisqualified(ex.did, dOut, ex.block, nil) {
+		if !st.isDoorCandidateDisqualified(ex.did, dOut, ex.block, nil) && dOut.DwellSeconds[ex.block] < doorRecordMaxDwellSec {
 			addHitCapped(dOut.HandoffHits, ex.block, 2)
+			st.healDoorwayDwell(ex.did, dOut, ex.block)
 			if dOut.ConnectedRooms[ex.block] == nil {
 				dOut.ConnectedRooms[ex.block] = make(map[string]int)
 			}

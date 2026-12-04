@@ -4,6 +4,7 @@ FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 ARG TARGETVARIANT=""
+ARG VERSION=dev
 
 WORKDIR /src
 COPY go.mod ./
@@ -13,7 +14,7 @@ COPY internal ./internal
 RUN GOARM="" && \
     if [ "$TARGETARCH" = "arm" ] && [ "$TARGETVARIANT" = "v7" ]; then GOARM=7; fi && \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH GOARM=$GOARM \
-    go build -trimpath -ldflags="-s -w" -o /out/lumicore ./cmd/lumicore
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/lumicore ./cmd/lumicore
 
 FROM ${BUILD_FROM}
 RUN apk add --no-cache ca-certificates tzdata

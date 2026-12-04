@@ -3,10 +3,23 @@ name: Validate LumiCore
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 jobs:
+  version-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify version files and tag alignment
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            bash scripts/check-version.sh "${{ github.ref_name }}"
+          else
+            bash scripts/check-version.sh
+          fi
+
   go-test:
     runs-on: ubuntu-latest
     steps:
