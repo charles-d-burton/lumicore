@@ -96,6 +96,12 @@ func TestMQTTConnectDiscoveryAndPublish(t *testing.T) {
 		CloudStatus: tracker.StatusLive,
 		PeopleCount: 1,
 	})
+	client.PublishRoomSnapshot("", "", "", "", tracker.RoomSnapshot{
+		DID:         "local2d.Hall/Sensor:1",
+		Available:   false,
+		CloudStatus: tracker.StatusIdle,
+		PeopleCount: 0,
+	})
 
 	time.Sleep(50 * time.Millisecond)
 	mu.Lock()
@@ -106,6 +112,7 @@ func TestMQTTConnectDiscoveryAndPublish(t *testing.T) {
 		"lumicore/status",
 		"homeassistant/sensor/lumicore/54ef44a1b2c3_people_count/config",
 		"lumicore/54ef44a1b2c3/state",
+		"lumicore/local2d_hall_sensor_1/availability",
 	} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("expected MQTT stream to contain %q", want)

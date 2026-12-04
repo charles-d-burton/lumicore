@@ -405,7 +405,10 @@ func (s *Server) Snapshot() HubSnapshot {
 
 func (s *Server) deviceState(did string) DeviceState {
 	s.mu.RLock()
-	meta := s.devices[did]
+	m := DeviceMeta{DID: did}
+	if meta := s.devices[did]; meta != nil {
+		m = *meta
+	}
 	drv := s.drivers[did]
 	vals := make(map[string]any, len(s.values[did])+4)
 	maps.Copy(vals, s.values[did])
@@ -416,11 +419,6 @@ func (s *Server) deviceState(did string) DeviceState {
 	zones := slices.Clone(s.zones[did])
 	backups := slices.Clone(s.backups[did])
 	s.mu.RUnlock()
-
-	m := DeviceMeta{DID: did}
-	if meta != nil {
-		m = *meta
-	}
 
 	var snap tracker.RoomSnapshot
 	if drv != nil && drv.Info().SupportsLiveTrack {
@@ -580,10 +578,15 @@ func (s *Server) onTrackEvent(snap tracker.RoomSnapshot) {
 	}
 
 	s.mu.RLock()
-	meta := s.devices[snap.DID]
+	var meta DeviceMeta
+	hasMeta := false
+	if m := s.devices[snap.DID]; m != nil {
+		meta = *m
+		hasMeta = true
+	}
 	s.mu.RUnlock()
 
-	if s.mqttClient != nil && meta != nil {
+	if s.mqttClient != nil && hasMeta {
 		s.mqttClient.PublishRoomSnapshot(meta.Serial, meta.Name, meta.Area, meta.Model, snap)
 	}
 	sum := s.hubSummary(time.Now())

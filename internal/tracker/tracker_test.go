@@ -1,6 +1,7 @@
 package tracker_test
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -922,6 +923,127 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	if len(dlHeal.Snapshot(bedDID).SuggestedDoors) == 0 {
 		t.Fatalf("expected ResetFurniture to preserve learned doors, got %+v", dlHeal.Snapshot(bedDID))
 	}
+}
+
+func TestTrackerHelperCoverage(t *testing.T) {
+	did := "lumi1.54ef44a1b2c3"
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+
+	// PersonFilter: UpdateConfig, EntranceBlocks, FilterValidTargets, Reset
+	f := tracker.NewPersonFilter(tracker.DefaultFilterConfig())
+	f.UpdateConfig(tracker.FilterConfig{
+		MinSeparationBlocks: 2.0,
+		DwellIncrease:       1 * time.Second,
+		DwellDecrease:       1 * time.Second,
+		StaleTimeout:        5 * time.Second,
+	})
+	f.SetZones([]aqara.Zone{
+		{DeviceID: did, RangeID: 1, Name: "Door", RegionType: aqara.RegionEntrance, BlockList: []int{5}},
+		{DeviceID: did, RangeID: 2, Name: "Wall", RegionType: aqara.RegionEdge, BlockList: []int{6}},
+		{DeviceID: did, RangeID: 3, Name: "Pet", RegionType: aqara.RegionDetection, BlockList: []int{7}},
+	})
+	f.SetIgnoredZones([]string{"Pet"})
+	if eb := f.EntranceBlocks(); len(eb) != 1 {
+		t.Fatalf("expected 1 entrance block, got %v", eb)
+	}
+	valid := f.FilterValidTargets([]aqara.RawTarget{
+		{ID: 1, TargetType: aqara.TargetPerson, Col: 4.5, Row: 0.5},       // block 5 (valid)
+		{ID: 2, TargetType: aqara.TargetPerson, Col: 5.5, Row: 0.5},       // block 6 (edge masked)
+		{ID: 3, TargetType: aqara.TargetPerson, Col: 6.5, Row: 0.5},       // block 7 (ignored zone)
+		{ID: 4, TargetType: aqara.TargetInterference, Col: 1.5, Row: 1.5}, // non-person
+	})
+	if len(valid) != 1 || valid[0].ID != 1 {
+		t.Fatalf("unexpected FilterValidTargets result: %+v", valid)
+	}
+	f.Ingest(t0, valid)
+	f.Reset()
+	if snap := f.Snapshot(did, tracker.StatusLive, true, true); snap.PeopleCount != 0 || snap.RawTargetCount != 0 {
+		t.Fatalf("expected empty snapshot after Reset, got %+v", snap)
+	}
+
+	// LeaseManager: SetOccupancyGated, IsOccupancyGated, RefuseDevice, ClearAllRefusals
+	lm := tracker.NewLeaseManager(tracker.DefaultLeaseConfig(), func() time.Time { return t0 })
+	lm.RegisterDevice(did)
+	lm.SetOccupancyGated(false)
+	if lm.IsOccupancyGated() {
+		t.Fatalf("expected IsOccupancyGated=false")
+	}
+	lm.RefuseDevice(did)
+	if w := lm.Watched(); len(w) != 0 {
+		t.Fatalf("refused device should not be watched, got %v", w)
+	}
+	lm.ClearAllRefusals()
+	if w := lm.Watched(); len(w) != 1 || w[0] != did {
+		t.Fatalf("expected device watched after ClearAllRefusals, got %v", w)
+	}
+
+	// ZoneCorrelator: UpdateLocalState, SetManualLink
+	zc := tracker.NewZoneCorrelator("")
+	defer zc.Close()
+	zc.SetLocalEntities(did, []tracker.LocalEntity{{EntityID: "binary_sensor.desk", Name: "Desk", State: "off"}})
+	zc.UpdateLocalState(did, "binary_sensor.desk", true)
+	if ents := zc.LocalEntities(did); len(ents) != 1 || ents[0].State != "on" {
+		t.Fatalf("expected updated local state=on, got %+v", ents)
+	}
+	zc.SetManualLink(did, 1, "binary_sensor.desk")
+	if got := zc.LinkedEntityFor(did, []aqara.Zone{{RangeID: 1, Name: "Desk", RegionType: aqara.RegionDetection}}, 1); got != "binary_sensor.desk" {
+		t.Fatalf("expected manual link binary_sensor.desk, got %q", got)
+	}
+
+	// DoorLearner: Sync, SetEdgeBlocks, Tick, OverlapDedupEnabled, RecentTransitions, Reset
+	dl := tracker.NewDoorLearner("")
+	defer dl.Close()
+	dl.SetRoomName(did, "Office")
+	dl.Sync()
+	if !dl.OverlapDedupEnabled() {
+		t.Fatalf("expected OverlapDedupEnabled=true by default")
+	}
+	dl.SetEdgeBlocks(did, map[int]struct{}{6: {}})
+	dl.ObserveFrame(did, t0, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 1.5, Row: 1.5}}, nil)
+	dl.ObserveFrame(did, t0.Add(2*time.Second), []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 4.5, Row: 0.5}}, nil)
+	dl.Tick(t0.Add(5 * time.Second))
+	if snap := dl.Snapshot(did); snap.TotalEvents != 1 {
+		t.Fatalf("expected Tick to finalize timed-out track, got %+v", snap)
+	}
+	_ = dl.RecentTransitions(5)
+	dl.Reset(did)
+	if snap := dl.Snapshot(did); snap.TotalEvents != 0 {
+		t.Fatalf("expected 0 events after Reset, got %+v", snap)
+	}
+
+	// LiveTracker: WithDoorLearner, IngestLocalFrame, SetZones, SetIgnoredZones, ActiveRangeIDs,
+	// UpdateFilterConfig, LeaseViewer, ReleaseViewer, NotifyAuthRestored, idle supervisor loop
+	store := aqara.NewSessionStore(filepath.Join(t.TempDir(), "session.json"))
+	cloud := aqara.NewClient(store)
+	lt := tracker.NewLiveTracker(
+		cloud,
+		tracker.NewLeaseManager(tracker.DefaultLeaseConfig(), nil),
+		tracker.FilterConfig{MinSeparationBlocks: 2.0, DwellIncrease: 10 * time.Millisecond, DwellDecrease: 10 * time.Millisecond, StaleTimeout: 10 * time.Second},
+		nil,
+		nil,
+		tracker.WithDoorLearner(dl),
+		tracker.WithPeriods(time.Minute, time.Minute, 15*time.Millisecond),
+	)
+	localDID := "local2d.study"
+	lt.EnsureLocalDevice(localDID)
+	lt.SetZones(localDID, []aqara.Zone{{DeviceID: localDID, RangeID: 3, Name: "Desk", RegionType: aqara.RegionDetection, BlockList: []int{aqara.BlockID(2, 2)}}})
+	lt.SetIgnoredZones(localDID, []string{"Cat"})
+	lt.UpdateFilterConfig(tracker.FilterConfig{MinSeparationBlocks: 2.0, DwellIncrease: 10 * time.Millisecond, DwellDecrease: 10 * time.Millisecond, StaleTimeout: 10 * time.Second})
+	lt.IngestLocalFrame(localDID, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 2.5, Row: 2.5}})
+	if rids := lt.ActiveRangeIDs(localDID); len(rids) != 1 || rids[0] != 3 {
+		t.Fatalf("expected ActiveRangeIDs=[3], got %v", rids)
+	}
+	lt.SetOccupied(localDID, false)
+	lt.EnsureDevice(did)
+	lt.LeaseViewer(did, "v1", time.Minute)
+	lt.ReleaseViewer(did, "v1")
+	lt.NotifyAuthRestored()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	lt.Start(ctx)
+	time.Sleep(40 * time.Millisecond)
+	cancel()
+	lt.Stop()
 }
 
 func assertNoDoorFurnitureOverlap(t *testing.T, doors tracker.DoorReport, layout tracker.LayoutReport, explicitDoors map[int]struct{}) {

@@ -80,6 +80,9 @@ func TestRegistryResolveAndMetadata(t *testing.T) {
 	if len(infos) != 2 || infos[0].Name != "fp1e" || infos[1].Name != "fp2" {
 		t.Fatalf("expected sorted driver infos [fp1e fp2], got %+v", infos)
 	}
+	if err := reg.Close(); err != nil {
+		t.Fatalf("Registry.Close failed: %v", err)
+	}
 }
 
 func TestFP2DriverRefreshAndCommands(t *testing.T) {

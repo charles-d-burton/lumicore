@@ -593,3 +593,141 @@ func TestServerOverlapDoubleCountSuppressionAndTransitions(t *testing.T) {
 		t.Fatalf("expected TotalPeopleCount=2 when overlap_dedup=false, got %+v", hubOff)
 	}
 }
+
+func TestServerAuthEndpointsOccupancyLeaseFurnitureResetAndLifecycle(t *testing.T) {
+	did := "lumi1.54ef44a1b2c3"
+	aqaraMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":   0,
+				"result": map[string]any{"userId": "u1", "token": testToken()},
+			})
+		case "/res/query/by/resourceId":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"result": []map[string]any{
+					{"subjectId": did, "resourceId": aqara.RIDSensitivity, "value": "2"},
+					{"subjectId": did, "resourceId": aqara.RIDApproachDistance, "value": "1"},
+					{"subjectId": did, "resourceId": aqara.RIDAIMode, "value": "1"},
+				},
+			})
+		case "/devex/radar/range/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "result": []aqara.Zone{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer aqaraMock.Close()
+
+	stateDir := t.TempDir()
+	store := aqara.NewSessionStore(filepath.Join(stateDir, "session.json"))
+	cloud := aqara.NewClient(store, aqara.WithBaseURL(aqaraMock.URL+"/"))
+	reg, err := devices.NewDefaultRegistry(fp2.New(), local2d.New())
+	if err != nil {
+		t.Fatalf("registry error: %v", err)
+	}
+	srv := server.New(cloud, reg, tracker.NewLeaseManager(tracker.DefaultLeaseConfig(), nil), tracker.DefaultFilterConfig(), nil, stateDir, "tok", nil)
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	authedReq := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req, _ := http.NewRequest(method, httpSrv.URL+path, &buf)
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request %s %s failed: %v", method, path, err)
+		}
+		return r
+	}
+
+	// Auth status -> login -> status -> logout
+	resp := authedReq(http.MethodGet, "/api/v1/auth/status", nil)
+	var st aqara.SessionStatus
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || st.SignedIn {
+		t.Fatalf("expected signed_in=false initially, got status=%d %+v", resp.StatusCode, st)
+	}
+
+	resp = authedReq(http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"account":  "user@example.com",
+		"password": "secret",
+		"country":  "US",
+	})
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !st.SignedIn {
+		t.Fatalf("login failed: status=%d %+v", resp.StatusCode, st)
+	}
+
+	// Register device, list devices, set occupancy, viewer lease, refresh, reset furniture
+	resp = authedReq(http.MethodPost, "/api/v1/devices", map[string]any{
+		"devices": []map[string]any{
+			{"serial": "54EF44A1B2C3", "model": "PS-S02E", "name": "Bedroom"},
+		},
+	})
+	resp.Body.Close()
+
+	resp = authedReq(http.MethodGet, "/api/v1/devices", nil)
+	var hub server.HubSnapshot
+	_ = json.NewDecoder(resp.Body).Decode(&hub)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(hub.Devices) != 1 {
+		t.Fatalf("GET /api/v1/devices failed: status=%d devs=%d", resp.StatusCode, len(hub.Devices))
+	}
+
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/occupancy", map[string]any{"occupied": true})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !srv.Snapshot().Devices[did].Meta.Occupied {
+		t.Fatalf("POST occupancy failed: status=%d", resp.StatusCode)
+	}
+
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/lease", map[string]any{"viewer_id": "ui", "seconds": 30})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST lease failed: %d", resp.StatusCode)
+	}
+
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/refresh", nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST refresh failed: %d", resp.StatusCode)
+	}
+
+	resp = authedReq(http.MethodPost, "/api/v1/devices/"+did+"/furniture/reset", nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST furniture/reset failed: %d", resp.StatusCode)
+	}
+
+	resp = authedReq(http.MethodPost, "/api/v1/auth/logout", nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || cloud.Status().SignedIn {
+		t.Fatalf("POST logout failed: status=%d signed_in=%v", resp.StatusCode, cloud.Status().SignedIn)
+	}
+	srv.Stop()
+
+	// New server instance started against the same stateDir loads persisted devices & runs ListenAndServe cleanly
+	reg2, _ := devices.NewDefaultRegistry(fp2.New(), local2d.New())
+	srv2 := server.New(cloud, reg2, tracker.NewLeaseManager(tracker.DefaultLeaseConfig(), nil), tracker.DefaultFilterConfig(), nil, stateDir, "tok", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	srv2.Start(ctx)
+	if _, ok := srv2.Snapshot().Devices[did]; !ok {
+		t.Fatalf("expected persisted device %s after Start", did)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv2.ListenAndServe(ctx, "127.0.0.1:0") }()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("ListenAndServe returned error on cancel: %v", err)
+	}
+	srv2.Stop()
+}

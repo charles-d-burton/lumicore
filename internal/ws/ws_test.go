@@ -46,6 +46,9 @@ func TestDialUpgradeEchoAndPing(t *testing.T) {
 	if got != "echo:"+large {
 		t.Fatalf("unexpected echo length: got %d want %d", len(got), len("echo:"+large))
 	}
+	if err := c.WriteTextBytes([]byte("raw-bytes")); err != nil {
+		t.Fatalf("WriteTextBytes failed: %v", err)
+	}
 	if err := c.Ping(); err != nil {
 		t.Fatalf("Ping failed: %v", err)
 	}

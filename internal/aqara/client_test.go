@@ -225,3 +225,154 @@ func TestCode108HardFailsAfterSingleRetry(t *testing.T) {
 		t.Fatalf("expected exactly 2 attempts (initial + 1 retry), got %d", attempts.Load())
 	}
 }
+
+func TestValidateZoneWireZoneAndParseArrayTargets(t *testing.T) {
+	did := "lumi1.54ef44a1b2c3"
+	valid := aqara.Zone{
+		DeviceID:    did,
+		Name:        "Desk",
+		RegionType:  aqara.RegionDetection,
+		ColorID:     1,
+		Sensitivity: 2,
+		TagID:       "t1",
+		TagName:     "Desk",
+		BlockList:   []int{1, 2},
+	}
+	if err := aqara.ValidateZone(valid, did, true); err != nil {
+		t.Fatalf("expected valid new zone, got %v", err)
+	}
+	wireNew := aqara.WireZone(valid, true)
+	if _, hasRange := wireNew["rangeId"]; hasRange {
+		t.Fatalf("new WireZone should omit rangeId: %+v", wireNew)
+	}
+	valid.RangeID = 4
+	if err := aqara.ValidateZone(valid, did, false); err != nil {
+		t.Fatalf("expected valid edit zone, got %v", err)
+	}
+	wireEdit := aqara.WireZone(valid, false)
+	if wireEdit["rangeId"] != 4 || wireEdit["sensitivity"] != 2 {
+		t.Fatalf("unexpected edit WireZone: %+v", wireEdit)
+	}
+
+	invalidCases := []struct {
+		name  string
+		z     aqara.Zone
+		isNew bool
+	}{
+		{"new_edge", aqara.Zone{DeviceID: did, Name: "Wall", RegionType: aqara.RegionEdge, BlockList: []int{1}}, true},
+		{"new_with_rangeId", aqara.Zone{DeviceID: did, RangeID: 1, Name: "A", RegionType: aqara.RegionDetection, Sensitivity: 2, BlockList: []int{1}}, true},
+		{"edit_without_rangeId", aqara.Zone{DeviceID: did, Name: "A", RegionType: aqara.RegionDetection, Sensitivity: 2, BlockList: []int{1}}, false},
+		{"wrong_did", aqara.Zone{DeviceID: "other", Name: "A", RegionType: aqara.RegionDetection, Sensitivity: 2, BlockList: []int{1}}, true},
+		{"empty_blocks", aqara.Zone{DeviceID: did, Name: "A", RegionType: aqara.RegionDetection, Sensitivity: 2}, true},
+		{"oob_block", aqara.Zone{DeviceID: did, Name: "A", RegionType: aqara.RegionDetection, Sensitivity: 2, BlockList: []int{999}}, true},
+		{"dup_block", aqara.Zone{DeviceID: did, Name: "A", RegionType: aqara.RegionDetection, Sensitivity: 2, BlockList: []int{5, 5}}, true},
+		{"bad_region", aqara.Zone{DeviceID: did, RangeID: 1, Name: "A", RegionType: 9, BlockList: []int{5}}, false},
+		{"bad_sens", aqara.Zone{DeviceID: did, Name: "A", RegionType: aqara.RegionDetection, Sensitivity: 5, BlockList: []int{5}}, true},
+		{"empty_name", aqara.Zone{DeviceID: did, Name: "   ", RegionType: aqara.RegionEntrance, BlockList: []int{5}}, true},
+	}
+	for _, tc := range invalidCases {
+		if err := aqara.ValidateZone(tc.z, did, tc.isNew); err == nil {
+			t.Fatalf("expected ValidateZone error for case %s", tc.name)
+		}
+	}
+
+	// ParseLiveTargets with []any input (already JSON-decoded array)
+	rawArr := []any{
+		map[string]any{"id": float64(2), "state": float64(1), "targetType": float64(0), "x": float64(0), "y": float64(100), "rangeId": float64(7)},
+		map[string]any{"id": float64(3), "state": "0", "targetType": float64(0), "x": float64(0), "y": float64(100)},
+	}
+	parsed := aqara.ParseLiveTargets(rawArr)
+	if len(parsed) != 1 || parsed[0].ID != 2 || parsed[0].Row != 2 || parsed[0].RangeID == nil || *parsed[0].RangeID != 7 {
+		t.Fatalf("unexpected ParseLiveTargets([]any) result: %+v", parsed)
+	}
+}
+
+func TestClientZonesViewOpsRefreshAndErrors(t *testing.T) {
+	did := "lumi1.54ef44a1b2c3"
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	expSoon := now.Add(30 * time.Minute)
+	expFresh := now.Add(20 * 24 * time.Hour)
+
+	var seenPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
+		switch r.URL.Path {
+		case "/user/refresh-token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":   0,
+				"result": map[string]any{"token": makeTestJWT(expFresh)},
+			})
+		case "/devex/radar/range/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"result": []aqara.Zone{
+					{DeviceID: did, RangeID: 1, Name: "Desk", RegionType: aqara.RegionDetection, Sensitivity: 2, BlockList: []int{9}},
+				},
+			})
+		case "/devex/radar/range/set", "/devex/radar/range/del", "/app/view/subscribe", "/app/view/unsubscribe", "/res/write", "/custom/ping":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "result": map[string]any{"ok": true}})
+		case "/not-on-account":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": aqara.CodeNoPermission, "message": "no permission"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sessPath := filepath.Join(t.TempDir(), "session.json")
+	store := aqara.NewSessionStore(sessPath)
+	if store.Path() != sessPath {
+		t.Fatalf("unexpected SessionStore.Path: %q", store.Path())
+	}
+	_ = store.Save(&aqara.Session{
+		UserID: "u1", Token: makeTestJWT(expSoon), PhoneID: "P1", Area: "US", Country: "US", AppID: "a", AppKey: "k",
+	})
+	client := aqara.NewClient(
+		store,
+		aqara.WithBaseURL(srv.URL+"/"),
+		aqara.WithHTTPClient(srv.Client()),
+		aqara.WithClock(func() time.Time { return now }),
+		aqara.WithExtraIdentities([]aqara.AppIdentity{{AppID: "extra", AppKey: "ekey"}}),
+	)
+
+	ctx := context.Background()
+	refreshed, err := client.EnsureFresh(ctx, 2*time.Hour)
+	if err != nil || !refreshed {
+		t.Fatalf("expected EnsureFresh to refresh near-expiry token, got refreshed=%v err=%v", refreshed, err)
+	}
+	refreshed, err = client.EnsureFresh(ctx, 2*time.Hour)
+	if err != nil || refreshed {
+		t.Fatalf("expected EnsureFresh to skip fresh token, got refreshed=%v err=%v", refreshed, err)
+	}
+
+	zones, err := client.ListZones(ctx, did)
+	if err != nil || len(zones) != 1 {
+		t.Fatalf("ListZones failed: zones=%+v err=%v", zones, err)
+	}
+	if err := client.SetZone(ctx, did, zones[0], false); err != nil {
+		t.Fatalf("SetZone failed: %v", err)
+	}
+	if err := client.DeleteZones(ctx, did, []int{1}); err != nil {
+		t.Fatalf("DeleteZones failed: %v", err)
+	}
+	if err := client.ViewSubscribe(ctx, did, "cid-1"); err != nil {
+		t.Fatalf("ViewSubscribe failed: %v", err)
+	}
+	if err := client.ViewHeartbeat(ctx, did); err != nil {
+		t.Fatalf("ViewHeartbeat failed: %v", err)
+	}
+	if err := client.ViewUnsubscribe(ctx, did, "cid-1"); err != nil {
+		t.Fatalf("ViewUnsubscribe failed: %v", err)
+	}
+	wsURL, hdrs, err := client.PushSocketConfig()
+	if err != nil || wsURL == "" || hdrs.Get("Token") == "" {
+		t.Fatalf("PushSocketConfig failed: url=%q hdrs=%v err=%v", wsURL, hdrs, err)
+	}
+	if _, err := client.CallEndpoint(ctx, http.MethodPost, "custom/ping", `{"x":1}`, nil); err != nil {
+		t.Fatalf("CallEndpoint failed: %v", err)
+	}
+	_, err = client.CallEndpoint(ctx, http.MethodPost, "not-on-account", `{}`, nil)
+	if err == nil || !aqara.IsNotOnAccount(err) || err.Error() == "" {
+		t.Fatalf("expected IsNotOnAccount APIError, got %v", err)
+	}
+}
