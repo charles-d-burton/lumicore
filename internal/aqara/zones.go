@@ -257,19 +257,18 @@ func ParseLiveTargets(raw any) []RawTarget {
 			return nil
 		}
 	case []any:
-		b, err := json.Marshal(v)
-		if err != nil {
-			return nil
-		}
-		if err := json.Unmarshal(b, &slots); err != nil {
-			return nil
+		slots = make([]map[string]any, 0, len(v))
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				slots = append(slots, m)
+			}
 		}
 	default:
 		return nil
 	}
 	out := make([]RawTarget, 0, len(slots))
 	for _, slot := range slots {
-		if fmt.Sprint(slot["state"]) != "1" {
+		if !isStateOne(slot["state"]) {
 			continue
 		}
 		x, okX := toFloat64(slot["x"])
@@ -292,6 +291,14 @@ func ParseLiveTargets(raw any) []RawTarget {
 		out = append(out, t)
 	}
 	return out
+}
+
+func isStateOne(v any) bool {
+	if s, ok := v.(string); ok {
+		return s == "1"
+	}
+	n, ok := toIntOK(v)
+	return ok && n == 1
 }
 
 func toFloat64(v any) (float64, bool) {

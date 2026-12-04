@@ -117,7 +117,7 @@ func (st *doorState) isDoorBlock(did string, block int, entranceBlocks map[int]s
 }
 
 func buildDoorSnapshot(st *doorState) doorSnapshot {
-	for did := range st.dirtyDevices {
+	refreshPresence := func(did string, recomputeMatrix bool) {
 		hasData := st.data[did] != nil
 		hasLast := st.lastRoomTransition[did] != nil
 		var freshest *activeDoorTrackSnap
@@ -132,10 +132,15 @@ func buildDoorSnapshot(st *doorState) doorSnapshot {
 		}
 		if !hasData && !hasLast && freshest == nil {
 			delete(st.cachedDevices, did)
-			continue
+			return
 		}
-		doors := st.computeDoorReport(did)
-		layout := st.computeLayoutReport(did, doors)
+		prev, hasCached := st.cachedDevices[did]
+		doors := prev.doors
+		layout := prev.layout
+		if recomputeMatrix || !hasCached {
+			doors = st.computeDoorReport(did)
+			layout = st.computeLayoutReport(did, doors)
+		}
 		var lastCopy *TransitionEvent
 		if lt := st.lastRoomTransition[did]; lt != nil {
 			cp := *lt
@@ -148,7 +153,16 @@ func buildDoorSnapshot(st *doorState) doorSnapshot {
 			activeDoor:     freshest,
 		}
 	}
+	for did := range st.dirtyDevices {
+		refreshPresence(did, true)
+	}
+	for did := range st.dirtyPresence {
+		if _, already := st.dirtyDevices[did]; !already {
+			refreshPresence(did, false)
+		}
+	}
 	clear(st.dirtyDevices)
+	clear(st.dirtyPresence)
 
 	var overlaps []ActiveOverlap
 	if len(st.activeOverlaps) > 0 {

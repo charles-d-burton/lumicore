@@ -163,11 +163,11 @@ func (t *LiveTracker) IngestLocalFrame(did string, targets []aqara.RawTarget) {
 		fastExit = t.doors.ObserveFrame(did, now, valid, f.EntranceBlocks())
 	}
 	changed := f.IngestWithDoor(now, targets, fastExit)
-	curClusters := f.Snapshot(did, StatusLocal, true, true).Clusters
+	snap := f.Snapshot(did, StatusLocal, true, true)
 	smoothEmit := false
 	if !changed {
 		t.mu.Lock()
-		if now.Sub(t.lastEmitAt[did]) >= 200*time.Millisecond && clustersMoved(t.lastEmitPos[did], curClusters, 0.15) {
+		if now.Sub(t.lastEmitAt[did]) >= 200*time.Millisecond && clustersMoved(t.lastEmitPos[did], snap.Clusters, 0.15) {
 			smoothEmit = true
 		}
 		t.mu.Unlock()
@@ -175,9 +175,11 @@ func (t *LiveTracker) IngestLocalFrame(did string, targets []aqara.RawTarget) {
 	if changed || smoothEmit {
 		t.mu.Lock()
 		t.lastEmitAt[did] = now
-		t.lastEmitPos[did] = curClusters
+		t.lastEmitPos[did] = snap.Clusters
 		t.mu.Unlock()
-		t.emitSnapshot(did)
+		if t.onEvent != nil {
+			t.onEvent(snap)
+		}
 	}
 }
 
@@ -400,6 +402,7 @@ func (t *LiveTracker) runSession(ctx context.Context) error {
 	clientID := ""
 	opened := t.clock()
 	lastPing := opened
+	lastTick := opened
 
 	defer func() {
 		if clientID != "" {
@@ -443,7 +446,10 @@ func (t *LiveTracker) runSession(ctx context.Context) error {
 			lastPing = now
 		}
 
-		t.tickAllFilters()
+		if now.Sub(lastTick) >= t.readTick {
+			t.tickAllFilters()
+			lastTick = now
+		}
 
 		text, err := conn.ReadText(t.readTick)
 		if err != nil {
@@ -574,9 +580,7 @@ func (t *LiveTracker) handleFrame(did string, targets []aqara.RawTarget) {
 		fastExit = t.doors.ObserveFrame(did, now, valid, f.EntranceBlocks())
 	}
 	changed := f.IngestWithDoor(now, targets, fastExit)
-	// Stream smooth ~4 Hz position updates whenever a person moves >= 0.15 blocks (0 extra Aqara API calls)
-	// so LumiCore Studio dots glide smoothly across the 16x20 grid instead of jumping between zones.
-	curClusters := f.Snapshot(did, StatusLive, true, true).Clusters
+	snap := f.Snapshot(did, StatusLive, true, true)
 	smoothEmit := false
 	if !changed {
 		t.mu.Lock()
@@ -584,7 +588,7 @@ func (t *LiveTracker) handleFrame(did string, targets []aqara.RawTarget) {
 		if t.leases.HasViewerLease(did) {
 			minPeriod = 180 * time.Millisecond
 		}
-		if now.Sub(t.lastEmitAt[did]) >= minPeriod && clustersMoved(t.lastEmitPos[did], curClusters, 0.15) {
+		if now.Sub(t.lastEmitAt[did]) >= minPeriod && clustersMoved(t.lastEmitPos[did], snap.Clusters, 0.15) {
 			smoothEmit = true
 		}
 		t.mu.Unlock()
@@ -592,9 +596,11 @@ func (t *LiveTracker) handleFrame(did string, targets []aqara.RawTarget) {
 	if changed || !wasLive || smoothEmit {
 		t.mu.Lock()
 		t.lastEmitAt[did] = now
-		t.lastEmitPos[did] = curClusters
+		t.lastEmitPos[did] = snap.Clusters
 		t.mu.Unlock()
-		t.emitSnapshot(did)
+		if t.onEvent != nil {
+			t.onEvent(snap)
+		}
 	}
 }
 

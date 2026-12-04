@@ -187,11 +187,11 @@ func (c *Conn) ReadText(timeout time.Duration) (string, error) {
 			_ = c.writeFrame(opClose, nil)
 			return "", io.EOF
 		case opText:
+			if fin {
+				return string(payload), nil
+			}
 			assembled.Reset()
 			assembled.Write(payload)
-			if fin {
-				return assembled.String(), nil
-			}
 			inFrag = true
 		case opContinuation:
 			if !inFrag {
@@ -205,8 +205,9 @@ func (c *Conn) ReadText(timeout time.Duration) (string, error) {
 	}
 }
 
-func (c *Conn) WriteText(msg string) error { return c.writeFrame(opText, []byte(msg)) }
-func (c *Conn) Ping() error                { return c.writeFrame(opPing, nil) }
+func (c *Conn) WriteText(msg string) error      { return c.writeFrame(opText, []byte(msg)) }
+func (c *Conn) WriteTextBytes(msg []byte) error { return c.writeFrame(opText, msg) }
+func (c *Conn) Ping() error                     { return c.writeFrame(opPing, nil) }
 
 func (c *Conn) Close() error {
 	c.closeMu.Lock()
@@ -270,43 +271,38 @@ func (c *Conn) writeFrame(op byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	var hdr bytes.Buffer
-	hdr.WriteByte(0x80 | op)
+	n := len(payload)
+	buf := make([]byte, 0, 14+n)
+	buf = append(buf, 0x80|op)
 	maskBit := byte(0)
 	if c.isClient {
 		maskBit = 0x80
 	}
-	n := len(payload)
 	switch {
 	case n < 126:
-		hdr.WriteByte(maskBit | byte(n))
+		buf = append(buf, maskBit|byte(n))
 	case n <= 65535:
-		hdr.WriteByte(maskBit | 126)
-		var ext [2]byte
-		binary.BigEndian.PutUint16(ext[:], uint16(n))
-		hdr.Write(ext[:])
+		buf = append(buf, maskBit|126, byte(n>>8), byte(n))
 	default:
-		hdr.WriteByte(maskBit | 127)
-		var ext [8]byte
-		binary.BigEndian.PutUint64(ext[:], uint64(n))
-		hdr.Write(ext[:])
+		buf = append(buf, maskBit|127)
+		buf = binary.BigEndian.AppendUint64(buf, uint64(n))
 	}
 
 	if c.isClient {
 		var maskKey [4]byte
 		_, _ = rand.Read(maskKey[:])
-		hdr.Write(maskKey[:])
-		masked := make([]byte, n)
-		for i := range payload {
-			masked[i] = payload[i] ^ maskKey[i%4]
+		buf = append(buf, maskKey[:]...)
+		start := len(buf)
+		buf = append(buf, payload...)
+		for i := range n {
+			buf[start+i] ^= maskKey[i&3]
 		}
-		hdr.Write(masked)
 	} else {
-		hdr.Write(payload)
+		buf = append(buf, payload...)
 	}
 
 	_ = c.netConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_, err := c.netConn.Write(hdr.Bytes())
+	_, err := c.netConn.Write(buf)
 	return err
 }
 

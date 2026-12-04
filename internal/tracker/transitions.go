@@ -154,17 +154,17 @@ func (st *doorState) recordTransition(ev TransitionEvent) TransitionEvent {
 	if ev.DID != "" {
 		cp := ev
 		st.lastRoomTransition[ev.DID] = &cp
-		st.markDirtyDevice(ev.DID)
+		st.markDirtyPresence(ev.DID)
 	}
 	if ev.FromDID != "" {
 		cp := ev
 		st.lastRoomTransition[ev.FromDID] = &cp
-		st.markDirtyDevice(ev.FromDID)
+		st.markDirtyPresence(ev.FromDID)
 	}
 	if ev.ToDID != "" {
 		cp := ev
 		st.lastRoomTransition[ev.ToDID] = &cp
-		st.markDirtyDevice(ev.ToDID)
+		st.markDirtyPresence(ev.ToDID)
 	}
 	return ev
 }

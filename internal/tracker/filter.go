@@ -169,7 +169,6 @@ func (f *PersonFilter) IngestWithDoor(now time.Time, raw []aqara.RawTarget, fast
 	defer f.mu.Unlock()
 
 	prevStable := f.stableCount
-	prevZones := maps.Clone(f.lastZoneCounts)
 	f.lastFrameAt = now
 	f.lastRawCount = len(raw)
 
@@ -221,10 +220,11 @@ func (f *PersonFilter) IngestWithDoor(now time.Time, raw []aqara.RawTarget, fast
 			zCounts[zName]++
 		}
 	}
+	zonesChanged := !maps.Equal(f.lastZoneCounts, zCounts)
 	f.lastZoneCounts = zCounts
 	f.applyDwellLocked(now, len(clusters), fastExit)
 
-	return f.stableCount != prevStable || !maps.Equal(prevZones, f.lastZoneCounts)
+	return f.stableCount != prevStable || zonesChanged
 }
 
 // EntranceBlocks returns the current Aqara RegionEntrance block set for door-aware tracking.

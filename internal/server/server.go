@@ -88,6 +88,7 @@ type Server struct {
 	values  map[string]map[string]any
 	attrs   map[string]map[string]map[string]any
 	zones   map[string][]aqara.Zone
+	backups map[string][]string
 
 	wsMu      sync.RWMutex
 	wsClients map[*ws.Conn]struct{}
@@ -138,6 +139,7 @@ func New(
 		values:     make(map[string]map[string]any),
 		attrs:      make(map[string]map[string]map[string]any),
 		zones:      make(map[string][]aqara.Zone),
+		backups:    make(map[string][]string),
 		wsClients:  make(map[*ws.Conn]struct{}),
 	}
 	allOpts := append([]tracker.LiveOption{tracker.WithDoorLearner(doorLearner)}, liveOpts...)
@@ -293,6 +295,7 @@ func (s *Server) registerDeviceInternal(serial, model, driverName, name, area st
 		s.values[did] = make(map[string]any)
 	}
 	s.mu.Unlock()
+	s.refreshBackups(did)
 
 	if binder, ok := drv.(interface{ AttachDoorLearner(*tracker.DoorLearner) }); ok {
 		binder.AttachDoorLearner(s.doors)
@@ -411,6 +414,7 @@ func (s *Server) deviceState(did string) DeviceState {
 		attrs[k] = maps.Clone(v)
 	}
 	zones := slices.Clone(s.zones[did])
+	backups := slices.Clone(s.backups[did])
 	s.mu.RUnlock()
 
 	m := DeviceMeta{DID: did}
@@ -448,7 +452,6 @@ func (s *Server) deviceState(did string) DeviceState {
 		vals["cloud_status"] = snap.CloudStatus
 	}
 
-	backups, _ := aqara.ListBackups(filepath.Join(s.stateDir, "backups", strings.ToLower(m.Serial)), 20)
 	if cs, ok := attrs["cloud_status"]; ok {
 		cs["backups"] = backups
 	}
@@ -511,6 +514,56 @@ func (s *Server) deviceState(did string) DeviceState {
 	}
 }
 
+type hubSummary struct {
+	totalPeople    int
+	multiplePeople bool
+	dedupCount     int
+	activeOverlaps []tracker.ActiveOverlap
+}
+
+func (s *Server) hubSummary(now time.Time) hubSummary {
+	s.mu.RLock()
+	dids := make([]string, 0, len(s.devices))
+	for did, drv := range s.drivers {
+		if drv != nil && drv.Info().SupportsLiveTrack {
+			dids = append(dids, did)
+		}
+	}
+	s.mu.RUnlock()
+
+	roomPeople := make(map[string]int, len(dids))
+	rawTotal := 0
+	maxRoom := 0
+	anyMulti := false
+	for _, did := range dids {
+		snap := s.live.Snapshot(did)
+		if snap.Available {
+			roomPeople[did] = snap.PeopleCount
+			rawTotal += snap.PeopleCount
+			maxRoom = max(maxRoom, snap.PeopleCount)
+			if snap.MultiplePeople {
+				anyMulti = true
+			}
+		}
+	}
+	overlaps := s.doors.ActiveOverlaps(now)
+	dedup := s.doors.OverlapDedupCount(now, roomPeople)
+	total := max(rawTotal-dedup, maxRoom, 0)
+	return hubSummary{
+		totalPeople:    total,
+		multiplePeople: anyMulti || total >= 2,
+		dedupCount:     rawTotal - total,
+		activeOverlaps: overlaps,
+	}
+}
+
+func (s *Server) refreshBackups(did string) {
+	list, _ := aqara.ListBackups(s.backupDirFor(did), 20)
+	s.mu.Lock()
+	s.backups[did] = list
+	s.mu.Unlock()
+}
+
 func (s *Server) onTrackEvent(snap tracker.RoomSnapshot) {
 	// Reinforce empirical correlation when a single local zone entity and single radar zone are active.
 	if active := s.live.ActiveRangeIDs(snap.DID); len(active) == 1 {
@@ -533,28 +586,28 @@ func (s *Server) onTrackEvent(snap tracker.RoomSnapshot) {
 	if s.mqttClient != nil && meta != nil {
 		s.mqttClient.PublishRoomSnapshot(meta.Serial, meta.Name, meta.Area, meta.Model, snap)
 	}
-	hub := s.Snapshot()
+	sum := s.hubSummary(time.Now())
 	ds := s.deviceState(snap.DID)
 	s.broadcast(map[string]any{
 		"type":                "device_updated",
 		"did":                 snap.DID,
 		"device":              ds,
-		"total_people_count":  hub.TotalPeopleCount,
-		"multiple_people":     hub.MultiplePeople,
-		"overlap_dedup_count": hub.OverlapDedupCount,
-		"active_overlaps":     hub.ActiveOverlaps,
+		"total_people_count":  sum.totalPeople,
+		"multiple_people":     sum.multiplePeople,
+		"overlap_dedup_count": sum.dedupCount,
+		"active_overlaps":     sum.activeOverlaps,
 	})
 }
 
 func (s *Server) onTransitionEvent(ev tracker.TransitionEvent) {
-	hub := s.Snapshot()
+	sum := s.hubSummary(time.Now())
 	s.broadcast(map[string]any{
 		"type":                "transition",
 		"event":               ev,
-		"total_people_count":  hub.TotalPeopleCount,
-		"multiple_people":     hub.MultiplePeople,
-		"overlap_dedup_count": hub.OverlapDedupCount,
-		"active_overlaps":     hub.ActiveOverlaps,
+		"total_people_count":  sum.totalPeople,
+		"multiple_people":     sum.multiplePeople,
+		"overlap_dedup_count": sum.dedupCount,
+		"active_overlaps":     sum.activeOverlaps,
 	})
 }
 

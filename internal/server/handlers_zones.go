@@ -32,6 +32,7 @@ func (s *Server) autoBackupZones(ctx context.Context, did, reason string) {
 	if lzs, ok := drv.(localZoneStore); ok {
 		if zs, err := lzs.LoadZones(did); err == nil && len(zs) > 0 {
 			_, _ = aqara.WriteBackup(s.backupDirFor(did), zs, time.Now(), reason)
+			s.refreshBackups(did)
 		}
 		return
 	}
@@ -40,6 +41,7 @@ func (s *Server) autoBackupZones(ctx context.Context, did, reason string) {
 		return
 	}
 	_, _ = aqara.WriteBackup(s.backupDirFor(did), zones, time.Now(), reason)
+	s.refreshBackups(did)
 }
 
 func (s *Server) handleSaveZone(w http.ResponseWriter, r *http.Request) {
@@ -146,6 +148,7 @@ func (s *Server) handleBackupZones(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	s.refreshBackups(did)
 	s.broadcast(map[string]any{"type": "device_updated", "device": s.deviceState(did)})
 	writeJSON(w, http.StatusOK, map[string]any{"backup": name, "zone_count": len(zones)})
 }

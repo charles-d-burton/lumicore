@@ -9,20 +9,23 @@ import (
 )
 
 func (s *Server) broadcast(msg any) {
-	raw, err := json.Marshal(msg)
-	if err != nil {
+	s.wsMu.RLock()
+	if len(s.wsClients) == 0 {
+		s.wsMu.RUnlock()
 		return
 	}
-	text := string(raw)
-	s.wsMu.RLock()
 	clients := make([]*ws.Conn, 0, len(s.wsClients))
 	for c := range s.wsClients {
 		clients = append(clients, c)
 	}
 	s.wsMu.RUnlock()
 
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
 	for _, c := range clients {
-		if err := c.WriteText(text); err != nil {
+		if err := c.WriteTextBytes(raw); err != nil {
 			s.removeWSClient(c)
 		}
 	}
@@ -46,7 +49,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer s.removeWSClient(conn)
 
 	initPayload, _ := json.Marshal(map[string]any{"type": "snapshot", "hub": s.Snapshot()})
-	if err := conn.WriteText(string(initPayload)); err != nil {
+	if err := conn.WriteTextBytes(initPayload); err != nil {
 		return
 	}
 

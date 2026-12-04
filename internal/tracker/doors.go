@@ -146,6 +146,7 @@ type doorState struct {
 	lastSaveAt         time.Time
 	cachedDevices      map[string]deviceMatrixSnap
 	dirtyDevices       map[string]struct{}
+	dirtyPresence      map[string]struct{}
 }
 
 // DoorLearner discovers doorways, room furniture, and cross-room transitions from 2D radar tracks.
@@ -172,6 +173,7 @@ func NewDoorLearner(filePath string) *DoorLearner {
 		data:               make(map[string]*persistedDeviceDoors),
 		cachedDevices:      make(map[string]deviceMatrixSnap),
 		dirtyDevices:       make(map[string]struct{}),
+		dirtyPresence:      make(map[string]struct{}),
 	}
 	st.load()
 	return &DoorLearner{
@@ -305,6 +307,12 @@ func (dl *DoorLearner) Snapshot(did string) DoorReport {
 func (st *doorState) markDirtyDevice(did string) {
 	if did != "" {
 		st.dirtyDevices[did] = struct{}{}
+	}
+}
+
+func (st *doorState) markDirtyPresence(did string) {
+	if did != "" {
+		st.dirtyPresence[did] = struct{}{}
 	}
 }
 

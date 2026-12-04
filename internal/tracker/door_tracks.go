@@ -15,8 +15,9 @@ func (dl *DoorLearner) ObserveFrame(did string, now time.Time, targets []aqara.R
 	entCopy := maps.Clone(entranceBlocks)
 	var emitted []TransitionEvent
 	dl.store.Do(func(st *doorState) bool {
-		exitedAtDoor, emitted = st.observeFrame(did, now, targetsCopy, entCopy)
-		return true
+		var publish bool
+		exitedAtDoor, emitted, publish = st.observeFrame(did, now, targetsCopy, entCopy)
+		return publish
 	})
 	dl.dispatchTransitions(emitted)
 	return exitedAtDoor
@@ -70,9 +71,10 @@ func (dl *DoorLearner) Tick(now time.Time) {
 	dl.dispatchTransitions(emitted)
 }
 
-func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.RawTarget, entranceBlocks map[int]struct{}) (bool, []TransitionEvent) {
+func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.RawTarget, entranceBlocks map[int]struct{}) (bool, []TransitionEvent, bool) {
 	var emitted []TransitionEvent
 	exitedAtDoor := false
+	publish := false
 
 	tmap := st.tracks[did]
 	if tmap == nil {
@@ -80,7 +82,6 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 		st.tracks[did] = tmap
 	}
 	d := st.ensure(did)
-	st.markDirtyDevice(did)
 
 	streamStart := st.streamStartAt[did]
 	streamWarmed := streamStart.IsZero() || now.Sub(streamStart) >= doorStreamWarmup
@@ -92,8 +93,12 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 			continue
 		}
 		seen[tgt.ID] = true
-		if d.VisitedBlocks[b] < doorVisitedCap {
-			d.VisitedBlocks[b]++
+		if prev := d.VisitedBlocks[b]; prev < doorVisitedCap {
+			d.VisitedBlocks[b] = prev + 1
+			if prev == 0 {
+				st.markDirtyDevice(did)
+				publish = true
+			}
 		}
 
 		if tr, exists := tmap[tgt.ID]; exists {
@@ -128,6 +133,8 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 									d.DwellSeconds[b] = next
 								}
 								st.dirty = true
+								st.markDirtyDevice(did)
+								publish = true
 							}
 						}
 					}
@@ -138,6 +145,10 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 			tr.lastRow = tgt.Row
 			tr.lastBlock = b
 			tr.lastAt = now
+			if tr.inDoorZone {
+				st.markDirtyPresence(did)
+				publish = true
+			}
 
 			distFromStart := math.Hypot(tgt.Col-tr.firstCol, tgt.Row-tr.firstRow)
 			if distFromStart > tr.maxTravel {
@@ -209,6 +220,9 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 			if atDoor {
 				exitedAtDoor = true
 			}
+			if tr.inDoorZone {
+				st.markDirtyPresence(did)
+			}
 			emitted = append(emitted, evs...)
 			delete(tmap, id)
 		}
@@ -217,7 +231,10 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 	emitted = append(emitted, st.evaluateOverlaps(now)...)
 	st.pruneRecentExits(now)
 	st.maybeSave(now, false)
-	return exitedAtDoor, emitted
+	if len(emitted) > 0 || len(st.dirtyDevices) > 0 || len(st.dirtyPresence) > 0 {
+		publish = true
+	}
+	return exitedAtDoor, emitted, publish
 }
 
 func (tr *activeTrack) recentExitTravel() float64 {
@@ -255,6 +272,9 @@ func (st *doorState) addDwell(did string, d *persistedDeviceDoors, b int, dt flo
 		}
 	}
 	st.dirty = true
+	if int(cur) != int(prev) {
+		st.markDirtyDevice(did)
+	}
 }
 
 func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, entranceBlocks map[int]struct{}) (bool, []TransitionEvent) {

@@ -5,10 +5,16 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/charles-d-burton/lumicore/internal/aqara"
 	"github.com/charles-d-burton/lumicore/internal/persist"
 	"github.com/charles-d-burton/lumicore/internal/stream"
+)
+
+const (
+	corrHitCap       = 500
+	corrSaveInterval = 30 * time.Second
 )
 
 // LocalEntity represents a local binary_sensor belonging to a tracked device.
@@ -36,9 +42,11 @@ type persistedDeviceCorr struct {
 }
 
 type corrState struct {
-	filePath string
-	local    map[string][]LocalEntity
-	data     map[string]*persistedDeviceCorr
+	filePath   string
+	local      map[string][]LocalEntity
+	data       map[string]*persistedDeviceCorr
+	dirty      bool
+	lastSaveAt time.Time
 }
 
 type corrSnap struct {
@@ -63,7 +71,7 @@ func NewZoneCorrelator(filePath string) *ZoneCorrelator {
 		store: stream.NewStore(
 			st,
 			buildCorrSnap,
-			stream.WithOnClose[corrState, corrSnap](func(s *corrState) { s.save() }),
+			stream.WithOnClose[corrState, corrSnap](func(s *corrState) { s.maybeSave(time.Now(), true) }),
 		),
 	}
 }
@@ -165,13 +173,18 @@ func (zc *ZoneCorrelator) ObserveLocalOn(did, entityID string, activeRangeIDs []
 		if d.Hits[entityID] == nil {
 			d.Hits[entityID] = make(map[int]int)
 		}
+		changed := false
 		for _, rid := range rids {
-			if rid > 0 {
-				d.Hits[entityID][rid] += weight
+			if rid > 0 && d.Hits[entityID][rid] < corrHitCap {
+				d.Hits[entityID][rid] = min(d.Hits[entityID][rid]+weight, corrHitCap)
+				changed = true
 			}
 		}
-		st.save()
-		return true
+		if changed {
+			st.dirty = true
+			st.maybeSave(time.Now(), false)
+		}
+		return changed
 	})
 	return true
 }
@@ -191,7 +204,8 @@ func (zc *ZoneCorrelator) SetManualLink(did string, rangeID int, entityID string
 			}
 			d.ManualLinks[rangeID] = clean
 		}
-		st.save()
+		st.dirty = true
+		st.maybeSave(time.Now(), true)
 		return true
 	})
 }
@@ -217,7 +231,8 @@ func (zc *ZoneCorrelator) SetIgnoredZones(did string, names []string) []string {
 	zc.store.Do(func(st *corrState) bool {
 		d := st.ensure(did)
 		d.IgnoredZones = saved
-		st.save()
+		st.dirty = true
+		st.maybeSave(time.Now(), true)
 		return true
 	})
 	return clean
@@ -403,8 +418,17 @@ func round2(v float64) float64 {
 	return float64(int(v*100+0.5)) / 100
 }
 
-func (st *corrState) save() {
-	_ = persist.WriteJSONAtomic(st.filePath, st.data)
+func (st *corrState) maybeSave(now time.Time, force bool) {
+	if !st.dirty || st.filePath == "" {
+		return
+	}
+	if !force && !st.lastSaveAt.IsZero() && now.Sub(st.lastSaveAt) < corrSaveInterval {
+		return
+	}
+	if err := persist.WriteJSONAtomic(st.filePath, st.data); err == nil {
+		st.dirty = false
+		st.lastSaveAt = now
+	}
 }
 
 func (st *corrState) load() {
