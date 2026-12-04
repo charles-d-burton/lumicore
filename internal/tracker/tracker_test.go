@@ -462,9 +462,12 @@ func TestAutomaticFurnitureAndObstacleDetection(t *testing.T) {
 		}
 	}
 
-	// Sit stationary at a desk/chair cell (row 4, col 4) for 70 seconds
+	// Walk to desk/chair cell (row 4, col 4) and sit stationary for 80 seconds
 	sitBase := t0.Add(time.Duration(sec+5) * time.Second)
-	for i := 0; i <= 70; i++ {
+	dl.ObserveFrame(did, sitBase.Add(-2*time.Second), []aqara.RawTarget{
+		{ID: 2, TargetType: 0, Col: 7.5, Row: 4.5},
+	}, nil)
+	for i := 0; i <= 80; i++ {
 		dl.ObserveFrame(did, sitBase.Add(time.Duration(i)*time.Second), []aqara.RawTarget{
 			{ID: 2, TargetType: 0, Col: 4.5, Row: 4.5},
 		}, nil)
@@ -683,14 +686,17 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 		dlLive.ObserveFrame(bedDID, base.Add(2*time.Second), []aqara.RawTarget{{ID: 10 + i, TargetType: 0, Col: 3.5, Row: 3.5}}, nil)
 		dlLive.ObserveFrame(bedDID, base.Add(5*time.Second), nil, nil)
 	}
-	// Sit stationary on adjacent cell (3.5, 4.5) = block 68 for 65 seconds -> becomes seating
+	// Walk to adjacent cell (3.5, 4.5) = block 68 and sit stationary for 80 seconds -> becomes seating
 	sitStart := t0.Add(90 * time.Second)
-	for sec := 0; sec <= 65; sec++ {
+	dlLive.ObserveFrame(bedDID, sitStart.Add(-2*time.Second), []aqara.RawTarget{
+		{ID: 50, TargetType: 0, Col: 1.5, Row: 4.5},
+	}, nil)
+	for sec := 0; sec <= 80; sec++ {
 		dlLive.ObserveFrame(bedDID, sitStart.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{
 			{ID: 50, TargetType: 0, Col: 3.5, Row: 4.5},
 		}, nil)
 	}
-	if dp := dlLive.DoorPresence(bedDID, sitStart.Add(65*time.Second)); dp.InDoorZone {
+	if dp := dlLive.DoorPresence(bedDID, sitStart.Add(80*time.Second)); dp.InDoorZone {
 		t.Fatalf("seating cell adjacent to doorway should not trigger InDoorZone, got %+v", dp)
 	}
 	assertNoDoorFurnitureOverlap(t, dlLive.Snapshot(bedDID), dlLive.LayoutSnapshot(bedDID), nil)
@@ -853,6 +859,69 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 		t.Fatalf("expected established perimeter doorway block %d to supersede 240s dwell, got %+v", kitDoor, kitAfterStand)
 	}
 	assertNoDoorFurnitureOverlap(t, kitAfterStand, kitLayoutAfterStand, nil)
+
+	// 9. Motionless static FP2 ghost (0 travel for 150s) must NOT create seating furniture or dwell_heatmap.
+	ghostDID := "lumi1.ghosttest0000"
+	dlGhost := tracker.NewDoorLearner("")
+	defer dlGhost.Close()
+	for s := 0; s <= 150; s++ {
+		dlGhost.ObserveFrame(ghostDID, t0.Add(time.Duration(s)*time.Second), []aqara.RawTarget{
+			{ID: 77, TargetType: 0, Col: 10.9, Row: 2.2},
+		}, nil)
+	}
+	dlGhost.ObserveFrame(ghostDID, t0.Add(155*time.Second), nil, nil)
+	ghostLayout := dlGhost.LayoutSnapshot(ghostDID)
+	if len(ghostLayout.Seating) != 0 || len(ghostLayout.DwellHeatmap) != 0 {
+		t.Fatalf("motionless static FP2 ghost should produce 0 furniture/dwell, got %+v", ghostLayout)
+	}
+
+	// 10. Open-archway transit (Living Room -> occupancy-gated Kitchen within 1s, BEFORE Living Room's
+	// 2.5s doorTrackTimeout expires) must emit a cross-room handoff and learn portals on BOTH rooms.
+	dlArch := tracker.NewDoorLearner("")
+	defer dlArch.Close()
+	dlArch.SetRoomName(livDID, "Living Room")
+	dlArch.SetRoomName(kitDID, "Kitchen")
+	dlArch.SetZones(kitDID, []aqara.Zone{
+		{DeviceID: kitDID, RangeID: 103, Name: "Boundary", RegionType: aqara.RegionEdge, BlockList: kitEdge},
+	})
+	var archEvents []tracker.TransitionEvent
+	dlArch.SetTransitionCallback(func(ev tracker.TransitionEvent) {
+		archEvents = append(archEvents, ev)
+	})
+	// Walk across Living Room toward Kitchen archway (10.5, 8.5 -> 5.5, 1.5), last seen at t0+2s
+	dlArch.ObserveFrame(livDID, t0, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 10.5, Row: 8.5}}, nil)
+	dlArch.ObserveFrame(livDID, t0.Add(2*time.Second), []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 5.5, Row: 1.5}}, nil)
+	// Occupancy-gated Kitchen stream wakes at t0+2.5s and sees person enter at t0+3s (BEFORE Living Room's 2.5s timeout at t0+4.5s!)
+	dlArch.MarkStreamStarted(kitDID, t0.Add(2500*time.Millisecond))
+	dlArch.ObserveFrame(kitDID, t0.Add(3*time.Second), []aqara.RawTarget{{ID: 2, TargetType: 0, Col: 5.5, Row: 14.5}}, nil)
+	// Living Room stops seeing target and times out at t0+5s -> must match already-entered Kitchen track!
+	dlArch.ObserveFrame(livDID, t0.Add(5*time.Second), nil, nil)
+	// Person continues walking inward in Kitchen (earlyTravel >= 1.4 blocks) -> flushes deferred warmup handoff credit
+	dlArch.ObserveFrame(kitDID, t0.Add(5500*time.Millisecond), []aqara.RawTarget{{ID: 2, TargetType: 0, Col: 5.5, Row: 11.5}}, nil)
+	dlArch.ObserveFrame(kitDID, t0.Add(9*time.Second), nil, nil)
+
+	foundLivToKit := false
+	for _, ev := range archEvents {
+		if ev.Type == tracker.TransitionRoomHandoff && ev.FromRoom == "Living Room" && ev.ToRoom == "Kitchen" {
+			foundLivToKit = true
+		}
+	}
+	if !foundLivToKit {
+		t.Fatalf("expected Living Room -> Kitchen room_transition even when Kitchen entered before 2.5s timeout, got %+v", archEvents)
+	}
+	kitArchDoors := dlArch.Snapshot(kitDID)
+	if len(kitArchDoors.SuggestedDoors) == 0 {
+		t.Fatalf("expected occupancy-gated Kitchen to learn doorway portal from Living Room transit, got %+v", kitArchDoors)
+	}
+
+	// 11. ResetFurniture clears seating dwell while preserving learned doors.
+	dlHeal.ResetFurniture(bedDID)
+	if len(dlHeal.LayoutSnapshot(bedDID).Seating) != 0 {
+		t.Fatalf("expected ResetFurniture to clear seating, got %+v", dlHeal.LayoutSnapshot(bedDID))
+	}
+	if len(dlHeal.Snapshot(bedDID).SuggestedDoors) == 0 {
+		t.Fatalf("expected ResetFurniture to preserve learned doors, got %+v", dlHeal.Snapshot(bedDID))
+	}
 }
 
 func assertNoDoorFurnitureOverlap(t *testing.T, doors tracker.DoorReport, layout tracker.LayoutReport, explicitDoors map[int]struct{}) {

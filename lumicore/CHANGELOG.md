@@ -1,3 +1,11 @@
+## 0.7.5
+
+### Open-Archway Transits & Ghost-Proof Furniture
+- **Bidirectional Cross-Room Handoffs:** Fast room-to-room transits across open thresholds (like Living Room ↔ Kitchen, where you enter the next room before the 2.5s exit timeout finishes) now match in both directions and emit `room_transition` events reliably.
+- **Occupancy-Gated Entry & Portal Learning:** Walking inward from a perimeter doorway during occupancy-gated cloud warmup now learns entry doorways and cross-room portals while motionless mid-room spawns remain ignored.
+- **Ghost-Proof Seating & Clean Floor Map:** Motionless FP2 phantom reflections (`maxTravel < 1.0` block) can no longer accrue furniture dwell; `dwell_heatmap` now shows only confirmed `>= 60s` seating spots, and walking through cells gently decays stale dwell.
+- **Furniture-Only Reset:** Added a **Reset** button to **Detected Furniture** in Studio to wipe stale furniture dwell while keeping all learned doors.
+
 ## 0.7.1
 
 ### Doorway Preservation & Release Sync

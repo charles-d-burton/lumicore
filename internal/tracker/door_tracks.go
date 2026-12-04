@@ -29,9 +29,8 @@ func (dl *DoorLearner) FlushDevice(did string, now time.Time, entranceBlocks map
 	dl.store.Do(func(st *doorState) bool {
 		tmap := st.tracks[did]
 		for id, tr := range tmap {
-			if _, ev := st.finalizeTrack(did, id, tr, entCopy); ev != nil {
-				emitted = append(emitted, *ev)
-			}
+			_, evs := st.finalizeTrack(did, id, tr, entCopy)
+			emitted = append(emitted, evs...)
 			delete(tmap, id)
 		}
 		delete(st.streamStartAt, did)
@@ -52,9 +51,8 @@ func (dl *DoorLearner) Tick(now time.Time) {
 		for did, tmap := range st.tracks {
 			for id, tr := range tmap {
 				if now.Sub(tr.lastAt) >= doorTrackTimeout {
-					if _, ev := st.finalizeTrack(did, id, tr, nil); ev != nil {
-						emitted = append(emitted, *ev)
-					}
+					_, evs := st.finalizeTrack(did, id, tr, nil)
+					emitted = append(emitted, evs...)
 					delete(tmap, id)
 					st.markDirtyDevice(did)
 					changed = true
@@ -103,29 +101,36 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 			if dt > 0 && dt < 5.0 {
 				if math.Hypot(tgt.Col-tr.anchorCol, tgt.Row-tr.anchorRow) <= doorStationaryRadius {
 					if now.Sub(tr.anchorAt) >= doorStationaryMinDuration {
-						prev := d.DwellSeconds[b]
-						cur := math.Min(doorDwellCapSec, prev+dt)
-						d.DwellSeconds[b] = cur
-						establishedDoor := d.HandoffHits[b] > 0 || d.EntryHits[b]+d.ExitHits[b] >= 3
-						if cur >= doorMaxDwellSec && !establishedDoor && !st.isExplicitEntrance(did, b) {
-							prevBucket := int(math.Max(0, prev-doorMaxDwellSec) / doorDwellDecayStepSec)
-							newBucket := int((cur - doorMaxDwellSec) / doorDwellDecayStepSec)
-							if prev < doorMaxDwellSec {
-								newBucket++
+						if tr.maxTravel >= doorFurnitureMinTravel {
+							st.addDwell(did, d, b, dt)
+						} else {
+							if tr.pendingDwell == nil {
+								tr.pendingDwell = make(map[int]float64)
 							}
-							if newBucket > prevBucket {
-								steps := newBucket - prevBucket
-								decayHitMap(d.EntryHits, b, steps)
-								decayHitMap(d.ExitHits, b, steps)
-								decayHitMap(d.HandoffHits, b, steps)
-							}
+							tr.pendingDwell[b] = math.Min(doorDwellCapSec, tr.pendingDwell[b]+dt)
 						}
-						st.dirty = true
 					}
 				} else {
 					tr.anchorCol = tgt.Col
 					tr.anchorRow = tgt.Row
 					tr.anchorAt = now
+					if tr.maxTravel >= 1.5 {
+						if tr.walkedThrough == nil {
+							tr.walkedThrough = make(map[int]bool)
+						}
+						if !tr.walkedThrough[b] {
+							tr.walkedThrough[b] = true
+							if cur := d.DwellSeconds[b]; cur > 0 {
+								next := cur - doorWalkThroughDwellDecay
+								if next <= 0 {
+									delete(d.DwellSeconds, b)
+								} else {
+									d.DwellSeconds[b] = next
+								}
+								st.dirty = true
+							}
+						}
+					}
 				}
 			}
 
@@ -138,6 +143,12 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 			if distFromStart > tr.maxTravel {
 				tr.maxTravel = distFromStart
 			}
+			if tr.maxTravel >= doorFurnitureMinTravel && len(tr.pendingDwell) > 0 {
+				for pb, sec := range tr.pendingDwell {
+					st.addDwell(did, d, pb, sec)
+				}
+				clear(tr.pendingDwell)
+			}
 			if now.Sub(tr.firstAt) <= doorMotionWindow && distFromStart > tr.earlyTravel {
 				tr.earlyTravel = distFromStart
 			}
@@ -149,6 +160,20 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 			}
 			if cut > 0 {
 				tr.trail = slices.Clone(tr.trail[cut:])
+			}
+			if tr.pendingHandoffFrom != "" && tr.earlyTravel >= doorMinEndpointTravel {
+				entryBlock := st.projectEntryBlock(did, tr)
+				if st.isPerimeterBlock(did, d, entryBlock, nil) && !st.isDoorCandidateDisqualified(did, d, entryBlock, nil) {
+					addHitCapped(d.HandoffHits, entryBlock, 2)
+					st.healDoorwayDwell(did, d, entryBlock)
+					if d.ConnectedRooms[entryBlock] == nil {
+						d.ConnectedRooms[entryBlock] = make(map[string]int)
+					}
+					d.ConnectedRooms[entryBlock][tr.pendingHandoffFrom]++
+					st.dirty = true
+					st.markDirtyDevice(did)
+				}
+				tr.pendingHandoffFrom = ""
 			}
 			emitted = append(emitted, st.updateTrackDoorState(did, tgt.ID, tr, b, now, false, entranceBlocks)...)
 		} else {
@@ -169,7 +194,7 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 			}
 			tmap[tgt.ID] = tr
 			emitted = append(emitted, st.updateTrackDoorState(did, tgt.ID, tr, b, now, true, entranceBlocks)...)
-			if ev := st.matchCrossRoomEntry(did, b, tr.doorName, tr.bornAfterWarm, now); ev != nil {
+			if ev := st.matchCrossRoomEntry(did, tr, now); ev != nil {
 				emitted = append(emitted, *ev)
 			}
 		}
@@ -180,13 +205,11 @@ func (st *doorState) observeFrame(did string, now time.Time, targets []aqara.Raw
 			continue
 		}
 		if now.Sub(tr.lastAt) >= doorTrackTimeout {
-			atDoor, ev := st.finalizeTrack(did, id, tr, entranceBlocks)
+			atDoor, evs := st.finalizeTrack(did, id, tr, entranceBlocks)
 			if atDoor {
 				exitedAtDoor = true
 			}
-			if ev != nil {
-				emitted = append(emitted, *ev)
-			}
+			emitted = append(emitted, evs...)
 			delete(tmap, id)
 		}
 	}
@@ -210,7 +233,31 @@ func (tr *activeTrack) recentExitTravel() float64 {
 	return best
 }
 
-func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, entranceBlocks map[int]struct{}) (bool, *TransitionEvent) {
+func (st *doorState) addDwell(did string, d *persistedDeviceDoors, b int, dt float64) {
+	if dt <= 0 || d == nil {
+		return
+	}
+	prev := d.DwellSeconds[b]
+	cur := math.Min(doorDwellCapSec, prev+dt)
+	d.DwellSeconds[b] = cur
+	establishedDoor := d.HandoffHits[b] > 0 || d.EntryHits[b]+d.ExitHits[b] >= 3
+	if cur >= doorMaxDwellSec && !establishedDoor && !st.isExplicitEntrance(did, b) {
+		prevBucket := int(math.Max(0, prev-doorMaxDwellSec) / doorDwellDecayStepSec)
+		newBucket := int((cur - doorMaxDwellSec) / doorDwellDecayStepSec)
+		if prev < doorMaxDwellSec {
+			newBucket++
+		}
+		if newBucket > prevBucket {
+			steps := newBucket - prevBucket
+			decayHitMap(d.EntryHits, b, steps)
+			decayHitMap(d.ExitHits, b, steps)
+			decayHitMap(d.HandoffHits, b, steps)
+		}
+	}
+	st.dirty = true
+}
+
+func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, entranceBlocks map[int]struct{}) (bool, []TransitionEvent) {
 	lifetime := tr.lastAt.Sub(tr.firstAt)
 	if lifetime < doorMinLifetime || tr.maxTravel < doorMinTravelBlocks {
 		if tr.inDoorZone && tr.doorDir == "leaving" {
@@ -219,14 +266,15 @@ func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, en
 			if dn == "" {
 				dn, _ = st.doorNameForBlock(did, tr.lastBlock, entranceBlocks)
 			}
-			st.recentExits = append(st.recentExits, recentExit{
+			ex := recentExit{
 				did:      did,
 				name:     name,
 				doorName: dn,
 				block:    tr.lastBlock,
 				at:       tr.lastAt,
-			})
-			ev := st.recordTransition(TransitionEvent{
+			}
+			var evs []TransitionEvent
+			evs = append(evs, st.recordTransition(TransitionEvent{
 				Type:      TransitionRoomExited,
 				Timestamp: tr.lastAt,
 				DID:       did,
@@ -235,21 +283,27 @@ func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, en
 				Direction: "leaving",
 				Block:     tr.lastBlock,
 				TrackID:   targetID,
-			})
-			return true, &ev
+			}))
+			if hv := st.matchCrossRoomExit(ex); hv != nil {
+				evs = append(evs, *hv)
+			} else {
+				st.recentExits = append(st.recentExits, ex)
+			}
+			return true, evs
 		}
 		return false, nil
 	}
 	d := st.ensure(did)
 	recorded := false
 
-	if tr.bornAfterWarm && tr.earlyTravel >= doorMinEndpointTravel {
+	if tr.earlyTravel >= doorMinEndpointTravel {
 		entryBlock := st.projectEntryBlock(did, tr)
-		if !st.isDoorCandidateDisqualified(did, d, entryBlock, nil) {
+		allowEntry := tr.bornAfterWarm || st.isPerimeterBlock(did, d, entryBlock, nil)
+		if allowEntry && !st.isDoorCandidateDisqualified(did, d, entryBlock, nil) {
 			addHitCapped(d.EntryHits, entryBlock, 1)
 			recorded = true
 		}
-		if entryBlock != tr.firstBlock && !st.isDoorCandidateDisqualified(did, d, tr.firstBlock, nil) {
+		if tr.bornAfterWarm && entryBlock != tr.firstBlock && !st.isDoorCandidateDisqualified(did, d, tr.firstBlock, nil) {
 			addHitCapped(d.EntryHits, tr.firstBlock, 1)
 			recorded = true
 		}
@@ -278,21 +332,22 @@ func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, en
 			}
 		}
 		// Record tr.lastAt (actual radar disappearance), not FlushDevice's delayed timestamp.
-		st.recentExits = append(st.recentExits, recentExit{
+		ex := recentExit{
 			did:      did,
 			name:     name,
 			doorName: dn,
 			block:    exitBlock,
 			at:       tr.lastAt,
-		})
+		}
 		if recorded {
 			d.TotalEvents++
 			st.dirty = true
 			st.markDirtyDevice(did)
 		}
+		var evs []TransitionEvent
 		atDoor := tr.inDoorZone || st.isDoorBlock(did, exitBlock, entranceBlocks) || st.isDoorBlock(did, tr.lastBlock, entranceBlocks)
 		if atDoor {
-			ev := st.recordTransition(TransitionEvent{
+			evs = append(evs, st.recordTransition(TransitionEvent{
 				Type:      TransitionRoomExited,
 				Timestamp: tr.lastAt,
 				DID:       did,
@@ -301,10 +356,14 @@ func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, en
 				Direction: "leaving",
 				Block:     exitBlock,
 				TrackID:   targetID,
-			})
-			return true, &ev
+			}))
 		}
-		return false, nil
+		if hv := st.matchCrossRoomExit(ex); hv != nil {
+			evs = append(evs, *hv)
+		} else {
+			st.recentExits = append(st.recentExits, ex)
+		}
+		return atDoor, evs
 	}
 
 	if recorded {
@@ -389,10 +448,9 @@ func (st *doorState) stepTowardBoundary(did string, startCol, startRow, ux, uy, 
 	return best
 }
 
-func (st *doorState) matchCrossRoomEntry(entryDID string, entryBlock int, entryDoor string, bornAfterWarm bool, entryAt time.Time) *TransitionEvent {
+func (st *doorState) matchCrossRoomEntry(entryDID string, tr *activeTrack, entryAt time.Time) *TransitionEvent {
 	entryName := st.roomLabel(entryDID)
 	for i, ex := range slices.Backward(st.recentExits) {
-
 		if ex.did == entryDID {
 			continue
 		}
@@ -400,31 +458,8 @@ func (st *doorState) matchCrossRoomEntry(entryDID string, entryBlock int, entryD
 		if delta < -2*time.Second || delta > doorHandoffWindow {
 			continue
 		}
-		// Skip entry-block credit during warmup so late-join captures don't mark mid-room spawns as doors.
-		dIn := st.ensure(entryDID)
-		if bornAfterWarm && !st.isDoorCandidateDisqualified(entryDID, dIn, entryBlock, nil) {
-			addHitCapped(dIn.HandoffHits, entryBlock, 2)
-			st.healDoorwayDwell(entryDID, dIn, entryBlock)
-			if dIn.ConnectedRooms[entryBlock] == nil {
-				dIn.ConnectedRooms[entryBlock] = make(map[string]int)
-			}
-			dIn.ConnectedRooms[entryBlock][ex.name]++
-			st.dirty = true
-			st.markDirtyDevice(entryDID)
-		}
-
-		dOut := st.ensure(ex.did)
-		if !st.isDoorCandidateDisqualified(ex.did, dOut, ex.block, nil) {
-			addHitCapped(dOut.HandoffHits, ex.block, 2)
-			st.healDoorwayDwell(ex.did, dOut, ex.block)
-			if dOut.ConnectedRooms[ex.block] == nil {
-				dOut.ConnectedRooms[ex.block] = make(map[string]int)
-			}
-			dOut.ConnectedRooms[ex.block][entryName]++
-			st.dirty = true
-			st.markDirtyDevice(ex.did)
-		}
-
+		tr.matchedHandoff = true
+		st.applyHandoffCredit(ex, entryDID, tr)
 		st.recentExits = append(st.recentExits[:i], st.recentExits[i+1:]...)
 
 		ev := st.recordTransition(TransitionEvent{
@@ -436,13 +471,111 @@ func (st *doorState) matchCrossRoomEntry(entryDID string, entryBlock int, entryD
 			FromDoor:  ex.doorName,
 			ToDID:     entryDID,
 			ToRoom:    entryName,
-			ToDoor:    entryDoor,
+			ToDoor:    tr.doorName,
 			HandoffMS: max(delta.Milliseconds(), 0),
 			Overlap:   false,
 		})
 		return &ev
 	}
 	return nil
+}
+
+// matchCrossRoomExit pairs a newly finalized exit with a track that already appeared in an adjacent room
+// before doorTrackTimeout expired (common across open archways like Living Room <-> Kitchen).
+func (st *doorState) matchCrossRoomExit(ex recentExit) *TransitionEvent {
+	var bestDID string
+	var bestTr *activeTrack
+	var bestDelta time.Duration
+	bestAbs := time.Duration(math.MaxInt64)
+
+	for otherDID, tmap := range st.tracks {
+		if otherDID == ex.did {
+			continue
+		}
+		for _, tr := range tmap {
+			if tr.matchedHandoff {
+				continue
+			}
+			delta := tr.firstAt.Sub(ex.at)
+			if delta < -2*time.Second || delta > doorHandoffWindow {
+				continue
+			}
+			absDelta := delta
+			if absDelta < 0 {
+				absDelta = -absDelta
+			}
+			if bestTr == nil || absDelta < bestAbs {
+				bestDID = otherDID
+				bestTr = tr
+				bestDelta = delta
+				bestAbs = absDelta
+			}
+		}
+	}
+	if bestTr == nil {
+		return nil
+	}
+	bestTr.matchedHandoff = true
+	st.applyHandoffCredit(ex, bestDID, bestTr)
+	entryName := st.roomLabel(bestDID)
+	ev := st.recordTransition(TransitionEvent{
+		Type:      TransitionRoomHandoff,
+		Timestamp: bestTr.firstAt,
+		Direction: "between",
+		FromDID:   ex.did,
+		FromRoom:  ex.name,
+		FromDoor:  ex.doorName,
+		ToDID:     bestDID,
+		ToRoom:    entryName,
+		ToDoor:    bestTr.doorName,
+		HandoffMS: max(bestDelta.Milliseconds(), 0),
+		Overlap:   false,
+	})
+	return &ev
+}
+
+func (st *doorState) applyHandoffCredit(ex recentExit, entryDID string, tr *activeTrack) {
+	entryName := st.roomLabel(entryDID)
+	dIn := st.ensure(entryDID)
+	if tr.bornAfterWarm {
+		if !st.isDoorCandidateDisqualified(entryDID, dIn, tr.firstBlock, nil) {
+			addHitCapped(dIn.HandoffHits, tr.firstBlock, 2)
+			st.healDoorwayDwell(entryDID, dIn, tr.firstBlock)
+			if dIn.ConnectedRooms[tr.firstBlock] == nil {
+				dIn.ConnectedRooms[tr.firstBlock] = make(map[string]int)
+			}
+			dIn.ConnectedRooms[tr.firstBlock][ex.name]++
+			st.dirty = true
+			st.markDirtyDevice(entryDID)
+		}
+	} else if tr.earlyTravel >= doorMinEndpointTravel {
+		entryBlock := st.projectEntryBlock(entryDID, tr)
+		if st.isPerimeterBlock(entryDID, dIn, entryBlock, nil) && !st.isDoorCandidateDisqualified(entryDID, dIn, entryBlock, nil) {
+			addHitCapped(dIn.HandoffHits, entryBlock, 2)
+			st.healDoorwayDwell(entryDID, dIn, entryBlock)
+			if dIn.ConnectedRooms[entryBlock] == nil {
+				dIn.ConnectedRooms[entryBlock] = make(map[string]int)
+			}
+			dIn.ConnectedRooms[entryBlock][ex.name]++
+			st.dirty = true
+			st.markDirtyDevice(entryDID)
+		}
+	} else {
+		// Defer warmup entry credit until the entering track actually walks inward.
+		tr.pendingHandoffFrom = ex.name
+	}
+
+	dOut := st.ensure(ex.did)
+	if !st.isDoorCandidateDisqualified(ex.did, dOut, ex.block, nil) {
+		addHitCapped(dOut.HandoffHits, ex.block, 2)
+		st.healDoorwayDwell(ex.did, dOut, ex.block)
+		if dOut.ConnectedRooms[ex.block] == nil {
+			dOut.ConnectedRooms[ex.block] = make(map[string]int)
+		}
+		dOut.ConnectedRooms[ex.block][entryName]++
+		st.dirty = true
+		st.markDirtyDevice(ex.did)
+	}
 }
 
 func (st *doorState) pruneRecentExits(now time.Time) {

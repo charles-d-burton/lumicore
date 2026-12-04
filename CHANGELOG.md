@@ -3,6 +3,15 @@
 All notable changes to **LumiCore** are documented in this file.
 *(The Home Assistant App changelog is also mirrored in [`lumicore/CHANGELOG.md`](lumicore/CHANGELOG.md) so Home Assistant Supervisor displays release notes directly in the Apps UI.)*
 
+## [0.7.5] - 2026-12-04
+
+### Fixed
+- **Open-Archway Cross-Room Transits (Bidirectional Handoff):** `finalizeTrack` now checks active tracks in adjacent rooms via `matchCrossRoomExit`, catching fast room-to-room transits (such as Living Room ↔ Kitchen) where the person appears in the next room before the previous room's 2.5s track timeout expires. Occupancy-gated walking entries (`earlyTravel >= 1.4` blocks from a perimeter doorway) now also credit doorway entries and deferred cross-room handoffs instead of being discarded during stream warmup.
+- **Ghost-Proof Furniture Discovery:** Stationary dwell now buffers on each track until the target actually walks in or walks away (`maxTravel >= 1.0` block), preventing motionless FP2 phantom targets from creating fake seating furniture. Raised confirmed seating / `dwell_heatmap` display floor to 60s and added walk-through dwell decay (`-3s` per pass) so walkways self-clean.
+
+### Added
+- **Clear Furniture Reset (`POST /api/v1/devices/{did}/furniture/reset`):** Added a **Reset** button on the **Detected Furniture** panel in LumiCore Studio to clear stale furniture dwell without losing learned doorways.
+
 ## [0.7.1] - 2026-12-04
 
 ### Fixed

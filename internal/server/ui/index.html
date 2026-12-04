@@ -498,7 +498,10 @@
     </div>
 
     <div id="furniture-panel" style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px;">
-      <h2 style="margin:0 0 6px;">Detected Furniture</h2>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <h2 style="margin:0;">Detected Furniture</h2>
+        <button id="btn-reset-furniture" style="font-size:11px;padding:4px 8px;">Reset</button>
+      </div>
       <div id="furniture-summary" style="font-size:12px;color:var(--muted);margin-bottom:8px;">
         Learning seating spots and solid obstacles...
       </div>
@@ -1298,6 +1301,14 @@
     try {
       await api("POST", `api/v1/devices/${activeDid}/doors/reset`);
       toast("Door heatmap reset");
+    } catch (err) { toast(err.message, true); }
+  };
+  $("btn-reset-furniture").onclick = async () => {
+    if (!activeDid) return;
+    if (!confirm("Clear learned furniture dwell for this room? (Keeps learned doors)")) return;
+    try {
+      await api("POST", `api/v1/devices/${activeDid}/furniture/reset`);
+      toast("Furniture dwell cleared");
     } catch (err) { toast(err.message, true); }
   };
   $("btn-live-lease").onclick = () => {

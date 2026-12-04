@@ -259,3 +259,11 @@ func (s *Server) handleApplyDoors(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleResetDoors(w http.ResponseWriter, r *http.Request) {
 	s.handleResetLearning(w, r)
 }
+
+func (s *Server) handleResetFurniture(w http.ResponseWriter, r *http.Request) {
+	did := r.PathValue("did")
+	s.doors.ResetFurniture(did)
+	ds := s.deviceState(did)
+	s.broadcast(map[string]any{"type": "device_updated", "device": ds})
+	writeJSON(w, http.StatusOK, ds)
+}

@@ -38,6 +38,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/devices/{did}/learning/reset", s.handleResetLearning)
 	mux.HandleFunc("POST /api/v1/devices/{did}/doors/apply", s.handleApplyDoors)
 	mux.HandleFunc("POST /api/v1/devices/{did}/doors/reset", s.handleResetDoors)
+	mux.HandleFunc("POST /api/v1/devices/{did}/furniture/reset", s.handleResetFurniture)
 	mux.HandleFunc("GET /api/v1/transitions", s.handleListTransitions)
 	mux.HandleFunc("POST /api/v1/config", s.handleUpdateConfig)
 	mux.HandleFunc("GET /api/v1/ws", s.handleWS)

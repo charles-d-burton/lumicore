@@ -22,14 +22,16 @@ const (
 	doorMinEndpointTravel = 1.4
 	doorStationaryRadius      = 0.9
 	doorStationaryMinDuration = 12 * time.Second
-	doorMaxDwellSec           = 45.0
+	doorFurnitureMinTravel    = 1.0
+	doorWalkThroughDwellDecay = 3.0
+	doorMaxDwellSec           = 60.0
 	doorRecordMaxDwellSec     = 180.0
 	doorDwellCapSec           = 300.0
 	doorHitCap                = 100
 	doorVisitedCap            = 1000
 	doorDwellDecayStepSec     = 20.0
 	doorWalkDwellHealSec      = 10.0
-	doorDwellHeatmapMinSec    = 15.0
+	doorDwellHeatmapMinSec    = 60.0
 )
 
 // SuggestedDoor is a clustered doorway learned from walking entries, exits, and handoffs.
@@ -76,9 +78,13 @@ type activeTrack struct {
 	inDoorZone     bool
 	doorName       string
 	doorDir        string
-	enteredViaDoor bool
-	emittedEntry   bool
-	inDoorSince    time.Time
+	enteredViaDoor     bool
+	emittedEntry       bool
+	inDoorSince        time.Time
+	matchedHandoff     bool
+	pendingHandoffFrom string
+	pendingDwell       map[int]float64
+	walkedThrough      map[int]bool
 }
 
 type recentExit struct {
@@ -263,6 +269,22 @@ func (dl *DoorLearner) Reset(did string) {
 	dl.store.Do(func(st *doorState) bool {
 		delete(st.data, did)
 		delete(st.tracks, did)
+		st.dirty = true
+		st.markDirtyDevice(did)
+		st.maybeSave(time.Now(), true)
+		return true
+	})
+}
+
+// ResetFurniture clears learned stationary dwell for did while preserving doorway hits.
+func (dl *DoorLearner) ResetFurniture(did string) {
+	dl.store.Do(func(st *doorState) bool {
+		if d := st.data[did]; d != nil {
+			clear(d.DwellSeconds)
+		}
+		for _, tr := range st.tracks[did] {
+			clear(tr.pendingDwell)
+		}
 		st.dirty = true
 		st.markDirtyDevice(did)
 		st.maybeSave(time.Now(), true)
