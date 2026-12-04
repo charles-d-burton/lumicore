@@ -1,6 +1,6 @@
 name: LumiCore
 slug: lumicore
-version: "0.7.4"
+version: "0.7.5"
 description: Universal 2D mmWave presence intelligence sidecar for Home Assistant — works with Aqara FP2 and any local 2D mmWave sensor (LD2450, Everything Presence Lite, Apollo MTR-1) for multi-person tracking, 16x20 zone studio, doorway & furniture discovery.
 url: https://github.com/charles-d-burton/lumicore
 image: ghcr.io/charles-d-burton/lumicore
