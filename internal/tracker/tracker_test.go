@@ -1,11 +1,11 @@
 package tracker_test
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -36,7 +36,7 @@ func TestPersonFilterMaskingClusteringDwellAndStale(t *testing.T) {
 	frame1 := []aqara.RawTarget{
 		{ID: 1, TargetType: aqara.TargetPerson, Col: 2.2, Row: 2.2},
 		{ID: 2, TargetType: aqara.TargetPerson, Col: 3.1, Row: 2.2},
-		{ID: 3, TargetType: aqara.TargetPerson, Col: 5.5, Row: 5.5},       // masked by Fan interference zone
+		{ID: 3, TargetType: aqara.TargetPerson, Col: 5.5, Row: 5.5},         // masked by Fan interference zone
 		{ID: 4, TargetType: aqara.TargetInterference, Col: 10.5, Row: 10.5}, // targetType=1 ignored
 	}
 	f.Ingest(t0, frame1)
@@ -237,8 +237,7 @@ func TestLiveTrackerEndToEndPushSocket(t *testing.T) {
 		tracker.WithPeriods(5*time.Minute, 5*time.Minute, 30*time.Millisecond),
 	)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	lt.Start(ctx)
 	defer lt.Stop()
 
@@ -290,6 +289,7 @@ func TestZoneCorrelatorAndIgnoredZones(t *testing.T) {
 	// 2. Correlator learns Sitting Area <-> LivingArea via co-occurrence, Cat Desk via name match, and persists
 	corrPath := filepath.Join(t.TempDir(), "correlations.json")
 	zc := tracker.NewZoneCorrelator(corrPath)
+	defer zc.Close()
 	zc.SetLocalEntities(did, []tracker.LocalEntity{
 		{EntityID: "binary_sensor.fp2_living_room", Name: "Living Room Presence"},
 		{EntityID: "binary_sensor.fp2_sitting_area", Name: "Sitting Area"},
@@ -312,6 +312,7 @@ func TestZoneCorrelatorAndIgnoredZones(t *testing.T) {
 
 	// Reload from disk and confirm persistence
 	zc2 := tracker.NewZoneCorrelator(corrPath)
+	defer zc2.Close()
 	zc2.SetLocalEntities(did, zc.LocalEntities(did))
 	if got := zc2.IgnoredZones(did); len(got) != 1 || got[0] != "Cat Desk" {
 		t.Fatalf("expected persisted ignored zones [Cat Desk], got %v", got)
@@ -326,6 +327,7 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 	kitDID := "lumi1.bbbbbbbbbbbb"
 	doorPath := filepath.Join(t.TempDir(), "doors.json")
 	dl := tracker.NewDoorLearner(doorPath)
+	defer dl.Close()
 	dl.SetRoomName(bedDID, "Bedroom")
 	dl.SetRoomName(kitDID, "Kitchen")
 
@@ -340,7 +342,7 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 	}
 
 	// 2. Two real walks exiting Bedroom at doorway (col=1, row=2) -> entering Kitchen at doorway (col=14, row=3)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		base := t0.Add(time.Duration(10+i*20) * time.Second)
 		// Walk from inside Bedroom (6.5, 6.5) to Bedroom door (1.5, 2.5), then exit
 		dl.ObserveFrame(bedDID, base, []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
@@ -374,6 +376,7 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 
 	// 3. Reload from disk and verify persistence
 	dl2 := tracker.NewDoorLearner(doorPath)
+	defer dl2.Close()
 	if rep2 := dl2.Snapshot(bedDID); rep2.TotalEvents != 2 || len(rep2.SuggestedDoors) == 0 {
 		t.Fatalf("expected persisted doors after reload, got %+v", rep2)
 	}
@@ -381,6 +384,7 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 	// 4. Sitting at a desk (6,6) for 30s then walking to door (1,2) rejects the desk and keeps only the door
 	deskBlock := aqara.BlockID(6, 6)
 	dlDesk := tracker.NewDoorLearner("")
+	defer dlDesk.Close()
 	dlDesk.MarkStreamStarted(bedDID, t0) // track born at t0+1s is within 4s warmup!
 	for sec := 1; sec <= 30; sec++ {
 		dlDesk.ObserveFrame(bedDID, t0.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{{ID: 5, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
@@ -400,6 +404,7 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 	// 4b. Sitting in a cell that previously picked up door hits actively decays those hits to 0,
 	// while absence of data does NOT decay a real doorway.
 	dlDecay := tracker.NewDoorLearner("")
+	defer dlDecay.Close()
 	dlDecay.ObserveFrame(bedDID, t0, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
 	dlDecay.ObserveFrame(bedDID, t0.Add(2*time.Second), []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 3.5, Row: 3.5}}, nil)
 	dlDecay.ObserveFrame(bedDID, t0.Add(5*time.Second), nil, nil)
@@ -439,6 +444,7 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 func TestAutomaticFurnitureAndObstacleDetection(t *testing.T) {
 	did := "lumi1.cccccccccccc"
 	dl := tracker.NewDoorLearner("")
+	defer dl.Close()
 	t0 := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
 
 	// Walk a 6x6 perimeter ring (rows 4..9, cols 4..9) around an unvisited 2x2 table (rows 6..7, cols 6..7)
@@ -492,6 +498,7 @@ func TestDoorTransitionsAndOverlapDedup(t *testing.T) {
 	hallDID := "local2d.hallway"
 
 	dl := tracker.NewDoorLearner("")
+	defer dl.Close()
 	dl.SetRoomName(officeDID, "Office")
 	dl.SetRoomName(hallDID, "Hallway")
 
@@ -576,5 +583,198 @@ func TestDoorTransitionsAndOverlapDedup(t *testing.T) {
 	}
 	if !foundHandoff {
 		t.Fatalf("expected overlapping room_transition Office -> Hallway, got %+v", events)
+	}
+}
+
+func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
+	bedDID := "lumi1.54ef449884d4"
+	livDID := "lumi1.54ef44988c11"
+
+	// Exact Charles Bedroom geometry: 4x4 Bed Zone (rows 0..3, cols 0..3), 2x4 Desk Zone
+	// (rows 4..5, cols 0..3), Boundary edge wall along cols 4..13 and rows 6..13.
+	var bedBlocks, deskBlocks, edgeBlocks []int
+	for r := 0; r <= 3; r++ {
+		for c := 0; c <= 3; c++ {
+			bedBlocks = append(bedBlocks, aqara.BlockID(r, c))
+		}
+	}
+	for r := 4; r <= 5; r++ {
+		for c := 0; c <= 3; c++ {
+			deskBlocks = append(deskBlocks, aqara.BlockID(r, c))
+		}
+	}
+	for r := 0; r <= 13; r++ {
+		for c := 0; c <= 13; c++ {
+			if r >= 6 || c >= 4 {
+				edgeBlocks = append(edgeBlocks, aqara.BlockID(r, c))
+			}
+		}
+	}
+	zones := []aqara.Zone{
+		{DeviceID: bedDID, RangeID: 2, Name: "Bed Zone", RegionType: aqara.RegionDetection, BlockList: bedBlocks},
+		{DeviceID: bedDID, RangeID: 1, Name: "Desk Zone", RegionType: aqara.RegionDetection, BlockList: deskBlocks},
+		{DeviceID: bedDID, RangeID: 103, Name: "Boundary", RegionType: aqara.RegionEdge, BlockList: edgeBlocks},
+	}
+
+	// 1. Persisted handoff hit right in the middle of Bed Zone (block 34 = row 2, col 1) must be rejected
+	// once zones are loaded, while wall-perimeter block 52 (row 3, col 3) remains a valid doorway.
+	doorPath := filepath.Join(t.TempDir(), "doors.json")
+	seedJSON := `{
+		"lumi1.54ef449884d4": {
+			"entry_hits": {"52": 1},
+			"exit_hits": {"52": 4, "35": 1, "68": 2},
+			"handoff_hits": {"34": 2},
+			"dwell_seconds": {"19": 15, "35": 12, "67": 44, "68": 23, "82": 300, "83": 300, "84": 253},
+			"visited_blocks": {"19": 10, "34": 5, "35": 12, "52": 8, "67": 50, "68": 30, "82": 300, "83": 300, "84": 250},
+			"connected_rooms": {"34": {"Living Room": 2}},
+			"total_events": 3
+		}
+	}`
+	if err := os.WriteFile(doorPath, []byte(seedJSON), 0o600); err != nil {
+		t.Fatalf("seed write failed: %v", err)
+	}
+
+	dl := tracker.NewDoorLearner(doorPath)
+	defer dl.Close()
+	dl.SetRoomName(bedDID, "Charles Bedroom")
+	dl.SetRoomName(livDID, "Living Room")
+	dl.SetZones(bedDID, zones)
+
+	rep := dl.Snapshot(bedDID)
+	if rep.Heatmap[34] != 0 || rep.Heatmap[35] != 0 {
+		t.Fatalf("expected middle-of-bed blocks 34 and 35 to have 0 door score, got heatmap=%v", rep.Heatmap)
+	}
+	if len(rep.SuggestedDoors) != 1 || len(rep.SuggestedDoors[0].Blocks) != 1 || rep.SuggestedDoors[0].Blocks[0] != 52 {
+		t.Fatalf("expected only perimeter doorway block 52 to be suggested, got %+v", rep.SuggestedDoors)
+	}
+
+	// Verify ZERO overlap between doors (Heatmap + SuggestedDoors) and layout (Seating + Obstacles + DwellHeatmap)
+	layout := dl.LayoutSnapshot(bedDID)
+	assertNoDoorFurnitureOverlap(t, rep, layout, nil)
+
+	// 2. Late-join cross-room handoff during stream warmup must NOT credit HandoffHits to mid-room spawn
+	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	dlLive := tracker.NewDoorLearner("")
+	defer dlLive.Close()
+	dlLive.SetRoomName(bedDID, "Charles Bedroom")
+	dlLive.SetRoomName(livDID, "Living Room")
+	dlLive.SetZones(bedDID, zones)
+
+	// Exit Living Room cleanly
+	dlLive.ObserveFrame(livDID, t0, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 8.5, Row: 8.5}}, nil)
+	dlLive.ObserveFrame(livDID, t0.Add(2*time.Second), []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 4.5, Row: 1.5}}, nil)
+	dlLive.ObserveFrame(livDID, t0.Add(5*time.Second), nil, nil)
+
+	// Bedroom stream opens via occupancy gating; 1s later (within warmup) first frame spawns on bed (1.5, 2.5) = block 34
+	// AND even on a perimeter block (0.5, 0.5) = block 1 during warmup, handoff must not pollute entry hits.
+	dlLive.MarkStreamStarted(bedDID, t0.Add(5*time.Second))
+	dlLive.ObserveFrame(bedDID, t0.Add(6*time.Second), []aqara.RawTarget{{ID: 2, TargetType: 0, Col: 0.5, Row: 0.5}}, nil)
+	if snap := dlLive.Snapshot(bedDID); snap.Heatmap[1] != 0 || len(snap.SuggestedDoors) != 0 {
+		t.Fatalf("warmup handoff should not create door hits in entering room, got %+v", snap)
+	}
+
+	// 3. Standing/sitting on a seating cell (dwell >= 25s) adjacent to a door must NOT trigger InDoorZone
+	// and HandoffHits must NEVER override >= 25s seating dwell.
+	dlLive.ObserveFrame(bedDID, t0.Add(20*time.Second), []aqara.RawTarget{{ID: 3, TargetType: 0, Col: 2.5, Row: 5.5}}, nil)
+	// Walk to perimeter door (3.5, 3.5) = block 52 twice to establish strong doorway score >= 5
+	for i := range 3 {
+		base := t0.Add(time.Duration(30+i*15) * time.Second)
+		dlLive.ObserveFrame(bedDID, base, []aqara.RawTarget{{ID: 10 + i, TargetType: 0, Col: 0.5, Row: 4.5}}, nil)
+		dlLive.ObserveFrame(bedDID, base.Add(2*time.Second), []aqara.RawTarget{{ID: 10 + i, TargetType: 0, Col: 3.5, Row: 3.5}}, nil)
+		dlLive.ObserveFrame(bedDID, base.Add(5*time.Second), nil, nil)
+	}
+	// Sit stationary on adjacent cell (3.5, 4.5) = block 68 for 35 seconds -> becomes seating
+	sitStart := t0.Add(90 * time.Second)
+	for sec := 0; sec <= 35; sec++ {
+		dlLive.ObserveFrame(bedDID, sitStart.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{
+			{ID: 50, TargetType: 0, Col: 3.5, Row: 4.5},
+		}, nil)
+	}
+	if dp := dlLive.DoorPresence(bedDID, sitStart.Add(35*time.Second)); dp.InDoorZone {
+		t.Fatalf("seating cell adjacent to doorway should not trigger InDoorZone, got %+v", dp)
+	}
+	assertNoDoorFurnitureOverlap(t, dlLive.Snapshot(bedDID), dlLive.LayoutSnapshot(bedDID), nil)
+
+	// 4. Explicit Entrance/Exit zone + enclosed interior obstacle: zero overlap in both directions
+	roomDID := "local2d.openroom"
+	dlRoom := tracker.NewDoorLearner("")
+	defer dlRoom.Close()
+	explicitDoor := aqara.BlockID(4, 4)
+	dlRoom.SetZones(roomDID, []aqara.Zone{
+		{DeviceID: roomDID, RangeID: 1, Name: "Main Door", RegionType: aqara.RegionEntrance, BlockList: []int{explicitDoor}},
+	})
+	// Walk 6x6 ring around an enclosed 2x2 table (rows 6..7, cols 6..7)
+	sec := 0
+	for r := 4; r <= 9; r++ {
+		for c := 4; c <= 9; c++ {
+			if (r == 6 || r == 7) && (c == 6 || c == 7) {
+				continue
+			}
+			dlRoom.ObserveFrame(roomDID, t0.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{
+				{ID: 1, TargetType: 0, Col: float64(c) + 0.5, Row: float64(r) + 0.5},
+			}, map[int]struct{}{explicitDoor: {}})
+			sec++
+		}
+	}
+	// Even if someone lingers 35s on the explicit Entrance/Exit door block, it must NOT be classified as furniture
+	lingerBase := t0.Add(time.Duration(sec+5) * time.Second)
+	for i := 0; i <= 35; i++ {
+		dlRoom.ObserveFrame(roomDID, lingerBase.Add(time.Duration(i)*time.Second), []aqara.RawTarget{
+			{ID: 2, TargetType: 0, Col: 4.5, Row: 4.5},
+		}, map[int]struct{}{explicitDoor: {}})
+	}
+	// Walk toward the enclosed table (6,6) and vanish so exit projection might touch the table
+	walkBase := lingerBase.Add(45 * time.Second)
+	for i := range 3 {
+		b := walkBase.Add(time.Duration(i*15) * time.Second)
+		dlRoom.ObserveFrame(roomDID, b, []aqara.RawTarget{{ID: 20 + i, TargetType: 0, Col: 4.5, Row: 6.5}}, map[int]struct{}{explicitDoor: {}})
+		dlRoom.ObserveFrame(roomDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 20 + i, TargetType: 0, Col: 5.8, Row: 6.5}}, map[int]struct{}{explicitDoor: {}})
+		dlRoom.ObserveFrame(roomDID, b.Add(5*time.Second), nil, map[int]struct{}{explicitDoor: {}})
+	}
+	roomDoors := dlRoom.Snapshot(roomDID)
+	roomLayout := dlRoom.LayoutSnapshot(roomDID)
+	if !roomLayout.Ready || len(roomLayout.Obstacles) == 0 {
+		t.Fatalf("expected enclosed table obstacle to be detected, got %+v", roomLayout)
+	}
+	assertNoDoorFurnitureOverlap(t, roomDoors, roomLayout, map[int]struct{}{explicitDoor: {}})
+}
+
+func assertNoDoorFurnitureOverlap(t *testing.T, doors tracker.DoorReport, layout tracker.LayoutReport, explicitDoors map[int]struct{}) {
+	t.Helper()
+	doorCells := make(map[int]string)
+	for b := range explicitDoors {
+		doorCells[b] = "explicit_entrance"
+	}
+	for _, sd := range doors.SuggestedDoors {
+		for _, b := range sd.Blocks {
+			doorCells[b] = "suggested_door"
+		}
+	}
+	for b, score := range doors.Heatmap {
+		if score > 0 {
+			if _, ok := doorCells[b]; !ok {
+				doorCells[b] = "door_heatmap"
+			}
+		}
+	}
+
+	for _, s := range layout.Seating {
+		for _, b := range s.Blocks {
+			if kind, bad := doorCells[b]; bad {
+				t.Fatalf("furniture seating block %d overlaps %s", b, kind)
+			}
+		}
+	}
+	for _, o := range layout.Obstacles {
+		for _, b := range o.Blocks {
+			if kind, bad := doorCells[b]; bad {
+				t.Fatalf("furniture obstacle block %d overlaps %s", b, kind)
+			}
+		}
+	}
+	for b := range layout.DwellHeatmap {
+		if kind, bad := doorCells[b]; bad {
+			t.Fatalf("furniture dwell_heatmap block %d overlaps %s", b, kind)
+		}
 	}
 }

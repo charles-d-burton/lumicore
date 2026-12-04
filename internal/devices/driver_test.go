@@ -121,6 +121,7 @@ func TestFP2DriverRefreshAndCommands(t *testing.T) {
 	})
 	cloud := aqara.NewClient(store, aqara.WithBaseURL(srv.URL+"/"))
 	drv := fp2.New()
+	defer drv.Close()
 
 	ctx := context.Background()
 	res, err := drv.Refresh(ctx, cloud, did)
@@ -176,6 +177,7 @@ func TestFP2DriverRefreshAndCommands(t *testing.T) {
 
 func TestLocal2DDriverZonesAndLearner(t *testing.T) {
 	drv := local2d.New()
+	defer drv.Close()
 	drv.AttachStateDir(t.TempDir())
 
 	info := drv.Info()

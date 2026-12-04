@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -253,13 +254,9 @@ func (c *Client) Login(ctx context.Context, account, password, country string) (
 	}
 
 	headers := make(map[string]string, len(StaticHeaders)+2)
-	for k, v := range StaticHeaders {
-		headers[k] = v
-	}
+	maps.Copy(headers, StaticHeaders)
 	if prev != nil {
-		for k, v := range prev.Headers {
-			headers[k] = v
-		}
+		maps.Copy(headers, prev.Headers)
 	}
 	headers["Cuty"] = region.Country
 	headers["Area"] = region.Area
@@ -319,7 +316,7 @@ func (c *Client) Login(ctx context.Context, account, password, country string) (
 		Token  string `json:"token"`
 	}
 	if err := json.Unmarshal(rawResult, &loginResp); err != nil || loginResp.Token == "" || loginResp.UserID == "" {
-		return SessionStatus{}, &AuthError{APIError: APIError{Endpoint: "user/login", Message: "answer carried no session"}}
+		return SessionStatus{}, &AuthError{Endpoint: "user/login", Message: "answer carried no session"}
 	}
 
 	now := float64(c.clock().UnixNano()) / 1e9
@@ -393,7 +390,7 @@ func (c *Client) refreshTokenLocked(ctx context.Context, sess *Session) (time.Ti
 		Token string `json:"token"`
 	}
 	if err := json.Unmarshal(res, &resp); err != nil || strings.Count(resp.Token, ".") != 2 {
-		return time.Time{}, &AuthError{APIError: APIError{Endpoint: "user/refresh-token", Message: "answer carried no token"}}
+		return time.Time{}, &AuthError{Endpoint: "user/refresh-token", Message: "answer carried no token"}
 	}
 	updated := sess.Clone()
 	updated.Token = resp.Token
@@ -610,10 +607,10 @@ func (c *Client) call(ctx context.Context, method, endpoint, payload string, ext
 func (c *Client) requireSessionLocked() (*Session, error) {
 	s, err := c.store.Load()
 	if err != nil {
-		return nil, &AuthError{APIError: APIError{Endpoint: "session", Message: err.Error()}}
+		return nil, &AuthError{Endpoint: "session", Message: err.Error()}
 	}
 	if !s.Valid() {
-		return nil, &AuthError{APIError: APIError{Endpoint: "session", Message: "not signed in"}}
+		return nil, &AuthError{Endpoint: "session", Message: "not signed in"}
 	}
 	return s, nil
 }

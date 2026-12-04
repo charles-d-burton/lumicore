@@ -188,9 +188,7 @@ func (t *LiveTracker) SetZones(did string, zones []aqara.Zone) {
 	t.mu.Unlock()
 	f.SetZones(zones)
 	if t.doors != nil {
-		zm := aqara.BuildZoneMap(zones)
-		t.doors.SetEdgeBlocks(did, zm.EdgeBlocks)
-		t.doors.SetEntranceZones(did, zones)
+		t.doors.SetZones(did, zones)
 	}
 }
 

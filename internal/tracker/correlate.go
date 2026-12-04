@@ -1,24 +1,24 @@
 package tracker
 
 import (
-	"encoding/json"
-	"os"
-	"path/filepath"
-	"sort"
+	"cmp"
+	"maps"
+	"slices"
 	"strings"
-	"sync"
 
 	"github.com/charles-d-burton/lumicore/internal/aqara"
+	"github.com/charles-d-burton/lumicore/internal/persist"
+	"github.com/charles-d-burton/lumicore/internal/stream"
 )
 
-// LocalEntity represents a local HomeKit/Matter/Zigbee binary_sensor belonging to an Aqara device.
+// LocalEntity represents a local binary_sensor belonging to a tracked device.
 type LocalEntity struct {
 	EntityID string `json:"entity_id"`
 	Name     string `json:"name"`
 	State    string `json:"state,omitempty"`
 }
 
-// ZoneLink represents an auto-correlated or manually pinned link between an Aqara zone and a local HA entity.
+// ZoneLink maps an Aqara detection zone to a local Home Assistant entity.
 type ZoneLink struct {
 	RangeID    int     `json:"range_id"`
 	ZoneName   string  `json:"zone_name"`
@@ -26,43 +26,89 @@ type ZoneLink struct {
 	EntityName string  `json:"entity_name,omitempty"`
 	Confidence float64 `json:"confidence"`
 	Hits       int     `json:"hits"`
-	Source     string  `json:"source"` // "manual", "cooccurrence", "name_match"
+	Source     string  `json:"source"`
 }
 
 type persistedDeviceCorr struct {
-	Hits         map[string]map[int]int `json:"hits,omitempty"`         // entity_id -> range_id -> score
-	ManualLinks  map[int]string         `json:"manual_links,omitempty"` // range_id -> entity_id
+	Hits         map[string]map[int]int `json:"hits,omitempty"`
+	ManualLinks  map[int]string         `json:"manual_links,omitempty"`
 	IgnoredZones []string               `json:"ignored_zones,omitempty"`
 }
 
-// ZoneCorrelator empirically correlates local HomeKit occupancy entities with Aqara Cloud zones
-// by scoring co-occurrence whenever a local entity turns ON while radar targets occupy an Aqara zone.
-type ZoneCorrelator struct {
-	mu       sync.RWMutex
+type corrState struct {
 	filePath string
-	local    map[string][]LocalEntity          // did -> local entities
-	data     map[string]*persistedDeviceCorr   // did -> persisted state
+	local    map[string][]LocalEntity
+	data     map[string]*persistedDeviceCorr
 }
 
-// NewZoneCorrelator creates a correlator backed by filePath (empty disables disk persistence).
+type corrSnap struct {
+	local map[string][]LocalEntity
+	data  map[string]*persistedDeviceCorr
+}
+
+// ZoneCorrelator correlates local occupancy entities with Aqara zones via co-occurrence.
+type ZoneCorrelator struct {
+	store *stream.Store[corrState, corrSnap]
+}
+
+// NewZoneCorrelator creates a channel-driven ZoneCorrelator persisted at filePath.
 func NewZoneCorrelator(filePath string) *ZoneCorrelator {
-	zc := &ZoneCorrelator{
+	st := corrState{
 		filePath: filePath,
 		local:    make(map[string][]LocalEntity),
 		data:     make(map[string]*persistedDeviceCorr),
 	}
-	zc.load()
-	return zc
+	st.load()
+	return &ZoneCorrelator{
+		store: stream.NewStore(
+			st,
+			buildCorrSnap,
+			stream.WithOnClose[corrState, corrSnap](func(s *corrState) { s.save() }),
+		),
+	}
 }
 
-func (zc *ZoneCorrelator) ensureLocked(did string) *persistedDeviceCorr {
-	d, ok := zc.data[did]
+// Close flushes pending correlation data and stops the correlator goroutine.
+func (zc *ZoneCorrelator) Close() error {
+	if zc == nil || zc.store == nil {
+		return nil
+	}
+	return zc.store.Close()
+}
+
+func buildCorrSnap(st *corrState) corrSnap {
+	loc := make(map[string][]LocalEntity, len(st.local))
+	for k, v := range st.local {
+		loc[k] = slices.Clone(v)
+	}
+	data := make(map[string]*persistedDeviceCorr, len(st.data))
+	for k, v := range st.data {
+		if v == nil {
+			continue
+		}
+		cp := &persistedDeviceCorr{
+			ManualLinks:  maps.Clone(v.ManualLinks),
+			IgnoredZones: slices.Clone(v.IgnoredZones),
+		}
+		if len(v.Hits) > 0 {
+			cp.Hits = make(map[string]map[int]int, len(v.Hits))
+			for eid, rm := range v.Hits {
+				cp.Hits[eid] = maps.Clone(rm)
+			}
+		}
+		data[k] = cp
+	}
+	return corrSnap{local: loc, data: data}
+}
+
+func (st *corrState) ensure(did string) *persistedDeviceCorr {
+	d, ok := st.data[did]
 	if !ok {
 		d = &persistedDeviceCorr{
 			Hits:        make(map[string]map[int]int),
 			ManualLinks: make(map[int]string),
 		}
-		zc.data[did] = d
+		st.data[did] = d
 	}
 	if d.Hits == nil {
 		d.Hits = make(map[string]map[int]int)
@@ -73,43 +119,38 @@ func (zc *ZoneCorrelator) ensureLocked(did string) *persistedDeviceCorr {
 	return d
 }
 
-// SetLocalEntities updates the known HomeKit/Matter binary_sensor entities for a device.
+// SetLocalEntities updates the known local binary_sensor entities for did.
 func (zc *ZoneCorrelator) SetLocalEntities(did string, entities []LocalEntity) {
-	zc.mu.Lock()
-	cp := make([]LocalEntity, len(entities))
-	copy(cp, entities)
-	zc.local[did] = cp
-	zc.mu.Unlock()
+	cp := slices.Clone(entities)
+	zc.store.Do(func(st *corrState) bool {
+		st.local[did] = cp
+		return true
+	})
 }
 
-// LocalEntities returns the known local binary_sensor entities for a device.
+// LocalEntities returns the known local binary_sensor entities for did.
 func (zc *ZoneCorrelator) LocalEntities(did string) []LocalEntity {
-	zc.mu.RLock()
-	defer zc.mu.RUnlock()
-	src := zc.local[did]
-	out := make([]LocalEntity, len(src))
-	copy(out, src)
-	return out
+	return slices.Clone(zc.store.Snapshot().local[did])
 }
 
 // UpdateLocalState updates the cached on/off state of one local entity.
 func (zc *ZoneCorrelator) UpdateLocalState(did, entityID string, occupied bool) {
-	zc.mu.Lock()
-	defer zc.mu.Unlock()
-	st := "off"
+	state := "off"
 	if occupied {
-		st = "on"
+		state = "on"
 	}
-	for i := range zc.local[did] {
-		if zc.local[did][i].EntityID == entityID {
-			zc.local[did][i].State = st
-			return
+	zc.store.Do(func(st *corrState) bool {
+		for i := range st.local[did] {
+			if st.local[did][i].EntityID == entityID {
+				st.local[did][i].State = state
+				return true
+			}
 		}
-	}
+		return false
+	})
 }
 
-// ObserveLocalOn records that local entityID turned ON while radar targets occupied activeRangeIDs.
-// Single-zone frames carry higher weight (+3) than multi-zone frames (+1) because they are unambiguous.
+// ObserveLocalOn scores co-occurrence when entityID turns ON alongside activeRangeIDs.
 func (zc *ZoneCorrelator) ObserveLocalOn(did, entityID string, activeRangeIDs []int) bool {
 	if entityID == "" || len(activeRangeIDs) == 0 {
 		return false
@@ -118,42 +159,44 @@ func (zc *ZoneCorrelator) ObserveLocalOn(did, entityID string, activeRangeIDs []
 	if len(activeRangeIDs) == 1 {
 		weight = 3
 	}
-	zc.mu.Lock()
-	d := zc.ensureLocked(did)
-	if d.Hits[entityID] == nil {
-		d.Hits[entityID] = make(map[int]int)
-	}
-	for _, rid := range activeRangeIDs {
-		if rid > 0 {
-			d.Hits[entityID][rid] += weight
+	rids := slices.Clone(activeRangeIDs)
+	zc.store.Do(func(st *corrState) bool {
+		d := st.ensure(did)
+		if d.Hits[entityID] == nil {
+			d.Hits[entityID] = make(map[int]int)
 		}
-	}
-	zc.mu.Unlock()
-	zc.save()
+		for _, rid := range rids {
+			if rid > 0 {
+				d.Hits[entityID][rid] += weight
+			}
+		}
+		st.save()
+		return true
+	})
 	return true
 }
 
-// SetManualLink pins rangeID to entityID (or clears the pin if entityID is empty).
+// SetManualLink pins rangeID to entityID, or clears the pin when entityID is empty.
 func (zc *ZoneCorrelator) SetManualLink(did string, rangeID int, entityID string) {
-	zc.mu.Lock()
-	d := zc.ensureLocked(did)
 	clean := strings.TrimSpace(entityID)
-	if clean == "" {
-		delete(d.ManualLinks, rangeID)
-	} else {
-		// Ensure 1-to-1 manual links per device
-		for rid, eid := range d.ManualLinks {
-			if eid == clean && rid != rangeID {
-				delete(d.ManualLinks, rid)
+	zc.store.Do(func(st *corrState) bool {
+		d := st.ensure(did)
+		if clean == "" {
+			delete(d.ManualLinks, rangeID)
+		} else {
+			for rid, eid := range d.ManualLinks {
+				if eid == clean && rid != rangeID {
+					delete(d.ManualLinks, rid)
+				}
 			}
+			d.ManualLinks[rangeID] = clean
 		}
-		d.ManualLinks[rangeID] = clean
-	}
-	zc.mu.Unlock()
-	zc.save()
+		st.save()
+		return true
+	})
 }
 
-// SetIgnoredZones sets the list of zone names excluded from people counting for did.
+// SetIgnoredZones sets the zone names excluded from people counting for did.
 func (zc *ZoneCorrelator) SetIgnoredZones(did string, names []string) []string {
 	seen := make(map[string]struct{}, len(names))
 	clean := make([]string, 0, len(names))
@@ -169,39 +212,36 @@ func (zc *ZoneCorrelator) SetIgnoredZones(did string, names []string) []string {
 		seen[key] = struct{}{}
 		clean = append(clean, t)
 	}
-	sort.Strings(clean)
-	zc.mu.Lock()
-	d := zc.ensureLocked(did)
-	d.IgnoredZones = clean
-	zc.mu.Unlock()
-	zc.save()
+	slices.Sort(clean)
+	saved := slices.Clone(clean)
+	zc.store.Do(func(st *corrState) bool {
+		d := st.ensure(did)
+		d.IgnoredZones = saved
+		st.save()
+		return true
+	})
 	return clean
 }
 
 // IgnoredZones returns the persisted ignored zone names for did.
 func (zc *ZoneCorrelator) IgnoredZones(did string) []string {
-	zc.mu.RLock()
-	defer zc.mu.RUnlock()
-	d := zc.data[did]
+	d := zc.store.Snapshot().data[did]
 	if d == nil {
 		return nil
 	}
-	return append([]string(nil), d.IgnoredZones...)
+	return slices.Clone(d.IgnoredZones)
 }
 
-// Resolve computes the best 1-to-1 ZoneLinks between Aqara detection zones and local HomeKit entities.
+// Resolve computes 1-to-1 ZoneLinks between detection zones and local entities.
 func (zc *ZoneCorrelator) Resolve(did string, zones []aqara.Zone) []ZoneLink {
-	zc.mu.RLock()
-	defer zc.mu.RUnlock()
-
-	d := zc.data[did]
-	localList := zc.local[did]
+	snap := zc.store.Snapshot()
+	d := snap.data[did]
+	localList := snap.local[did]
 	entityNames := make(map[string]string, len(localList))
 	for _, le := range localList {
 		entityNames[le.EntityID] = le.Name
 	}
 
-	// Only correlate Detection Zones (regionType == 0) with valid rangeId
 	detZones := make(map[int]aqara.Zone)
 	for _, z := range zones {
 		if z.RegionType == aqara.RegionDetection && z.RangeID > 0 {
@@ -216,7 +256,6 @@ func (zc *ZoneCorrelator) Resolve(did string, zones []aqara.Zone) []ZoneLink {
 	usedEntity := make(map[string]bool)
 	var links []ZoneLink
 
-	// 1. Apply manual pins first (highest priority)
 	if d != nil {
 		for rid, eid := range d.ManualLinks {
 			z, ok := detZones[rid]
@@ -241,13 +280,12 @@ func (zc *ZoneCorrelator) Resolve(did string, zones []aqara.Zone) []ZoneLink {
 		}
 	}
 
-	// 2. Empirical co-occurrence candidates (requires >= 3 weighted score and >= 60% specificity)
 	type candidate struct {
-		rid   int
-		eid   string
-		hits  int
-		conf  float64
-		src   string
+		rid  int
+		eid  string
+		hits int
+		conf float64
+		src  string
 	}
 	var cands []candidate
 	if d != nil {
@@ -276,11 +314,11 @@ func (zc *ZoneCorrelator) Resolve(did string, zones []aqara.Zone) []ZoneLink {
 			}
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].conf != cands[j].conf {
-			return cands[i].conf > cands[j].conf
+	slices.SortFunc(cands, func(a, b candidate) int {
+		if a.conf != b.conf {
+			return cmp.Compare(b.conf, a.conf)
 		}
-		return cands[i].hits > cands[j].hits
+		return cmp.Compare(b.hits, a.hits)
 	})
 	for _, c := range cands {
 		if usedRange[c.rid] || usedEntity[c.eid] {
@@ -299,7 +337,6 @@ func (zc *ZoneCorrelator) Resolve(did string, zones []aqara.Zone) []ZoneLink {
 		usedEntity[c.eid] = true
 	}
 
-	// 3. Exact normalized name match fallback (e.g. "Cat Desk" <-> "Cat Desk")
 	for rid, z := range detZones {
 		if usedRange[rid] {
 			continue
@@ -329,11 +366,11 @@ func (zc *ZoneCorrelator) Resolve(did string, zones []aqara.Zone) []ZoneLink {
 		}
 	}
 
-	sort.Slice(links, func(i, j int) bool { return links[i].RangeID < links[j].RangeID })
+	slices.SortFunc(links, func(a, b ZoneLink) int { return cmp.Compare(a.RangeID, b.RangeID) })
 	return links
 }
 
-// LinkedEntityFor returns the correlated HA entity_id for a given Aqara rangeID, if any.
+// LinkedEntityFor returns the correlated HA entity_id for rangeID, if any.
 func (zc *ZoneCorrelator) LinkedEntityFor(did string, zones []aqara.Zone, rangeID int) string {
 	for _, l := range zc.Resolve(did, zones) {
 		if l.RangeID == rangeID {
@@ -366,41 +403,19 @@ func round2(v float64) float64 {
 	return float64(int(v*100+0.5)) / 100
 }
 
-func (zc *ZoneCorrelator) save() {
-	if zc.filePath == "" {
-		return
-	}
-	zc.mu.RLock()
-	raw, err := json.MarshalIndent(zc.data, "", "  ")
-	zc.mu.RUnlock()
-	if err != nil {
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(zc.filePath), 0o700); err != nil {
-		return
-	}
-	tmp := zc.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, zc.filePath)
+func (st *corrState) save() {
+	_ = persist.WriteJSONAtomic(st.filePath, st.data)
 }
 
-func (zc *ZoneCorrelator) load() {
-	if zc.filePath == "" {
-		return
-	}
-	raw, err := os.ReadFile(zc.filePath)
-	if err != nil {
-		return
-	}
+func (st *corrState) load() {
 	var loaded map[string]*persistedDeviceCorr
-	if err := json.Unmarshal(raw, &loaded); err != nil {
+	ok, err := persist.ReadJSON(st.filePath, &loaded)
+	if err != nil || !ok {
 		return
 	}
 	for k, v := range loaded {
 		if v != nil {
-			zc.data[k] = v
+			st.data[k] = v
 		}
 	}
 }

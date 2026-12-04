@@ -1,3 +1,3 @@
 module github.com/charles-d-burton/lumicore
 
-go 1.22
+go 1.27

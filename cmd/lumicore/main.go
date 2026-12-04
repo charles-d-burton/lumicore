@@ -151,7 +151,7 @@ func runServe(args []string) {
 
 	srv := server.New(cloud, reg, leases, filterCfg, mqttClient, *stateDir, *apiToken, logger)
 
-	for _, raw := range strings.Split(*serialsCSV, ",") {
+	for raw := range strings.SplitSeq(*serialsCSV, ",") {
 		s := strings.TrimSpace(raw)
 		if s == "" {
 			continue

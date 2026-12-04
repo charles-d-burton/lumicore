@@ -81,6 +81,7 @@ func TestServerDriversAuthCommandsAndWebSocket(t *testing.T) {
 	leases := tracker.NewLeaseManager(tracker.DefaultLeaseConfig(), nil)
 
 	srv := server.New(cloud, reg, leases, tracker.DefaultFilterConfig(), nil, stateDir, "secret-token", nil)
+	defer srv.Stop()
 	httpSrv := httptest.NewServer(srv.Handler())
 	defer httpSrv.Close()
 
@@ -297,6 +298,7 @@ func TestServerLocal2DOfflinePipeline(t *testing.T) {
 		StaleTimeout:        10 * time.Second,
 	}
 	srv := server.New(cloud, reg, leases, fastCfg, nil, stateDir, "local-secret", nil)
+	defer srv.Stop()
 	httpSrv := httptest.NewServer(srv.Handler())
 	defer httpSrv.Close()
 
@@ -465,6 +467,7 @@ func TestServerOverlapDoubleCountSuppressionAndTransitions(t *testing.T) {
 		StaleTimeout:        10 * time.Second,
 	}
 	srv := server.New(cloud, reg, leases, fastCfg, nil, stateDir, "ov-secret", nil)
+	defer srv.Stop()
 	httpSrv := httptest.NewServer(srv.Handler())
 	defer httpSrv.Close()
 
@@ -523,7 +526,7 @@ func TestServerOverlapDoubleCountSuppressionAndTransitions(t *testing.T) {
 	_, _ = conn.ReadText(2 * time.Second) // initial snapshot
 
 	// Push 1 target standing inside the shared doorway on BOTH sensors simultaneously
-	for pass := 0; pass < 2; pass++ {
+	for pass := range 2 {
 		if pass == 1 {
 			time.Sleep(15 * time.Millisecond)
 		}
@@ -567,7 +570,7 @@ func TestServerOverlapDoubleCountSuppressionAndTransitions(t *testing.T) {
 
 	// Verify WS streamed at least one "transition" message
 	sawTransitionWS := false
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		msg, err := conn.ReadText(300 * time.Millisecond)
 		if err != nil {
 			break

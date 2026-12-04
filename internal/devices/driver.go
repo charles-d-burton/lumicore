@@ -3,7 +3,8 @@ package devices
 import (
 	"context"
 	"fmt"
-	"sort"
+	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -11,23 +12,21 @@ import (
 	"github.com/charles-d-burton/lumicore/internal/aqara"
 )
 
-// EntitySpec declaratively describes one Home Assistant entity exposed by a device driver.
-// The thin Python Marketplace integration reads these specs from GET /api/v1/drivers so
-// contributors adding a new Aqara product in Go don't need to write custom Python platforms.
+// EntitySpec describes one Home Assistant entity exposed by a driver.
 type EntitySpec struct {
 	Key            string   `json:"key"`
-	Platform       string   `json:"platform"` // sensor, binary_sensor, select, switch, button
+	Platform       string   `json:"platform"`
 	Name           string   `json:"name"`
 	DeviceClass    string   `json:"device_class,omitempty"`
 	StateClass     string   `json:"state_class,omitempty"`
-	EntityCategory string   `json:"entity_category,omitempty"` // config, diagnostic
+	EntityCategory string   `json:"entity_category,omitempty"`
 	Icon           string   `json:"icon,omitempty"`
-	Options        []string `json:"options,omitempty"` // for select entities
-	Command        string   `json:"command,omitempty"` // command name sent on write/press
+	Options        []string `json:"options,omitempty"`
+	Command        string   `json:"command,omitempty"`
 	RequiresCloud  bool     `json:"requires_cloud"`
 }
 
-// DriverInfo is the JSON-serializable metadata returned by GET /api/v1/drivers.
+// DriverInfo holds JSON-serializable metadata returned by GET /api/v1/drivers.
 type DriverInfo struct {
 	Name              string       `json:"name"`
 	DisplayName       string       `json:"display_name"`
@@ -36,15 +35,14 @@ type DriverInfo struct {
 	Entities          []EntitySpec `json:"entities"`
 }
 
-// RefreshResult holds the settings, optional zone map, and key/value entity states returned by Driver.Refresh.
+// RefreshResult holds settings, zones, and entity values returned by Driver.Refresh.
 type RefreshResult struct {
 	Values     map[string]any            `json:"values"`
 	Attributes map[string]map[string]any `json:"attributes,omitempty"`
 	Zones      []aqara.Zone              `json:"zones,omitempty"`
 }
 
-// LearningSuggestion represents one actionable insight learned by a device over time
-// (for example, a discovered FP2 doorway, an FP1E interference hotspot, or a lock schedule).
+// LearningSuggestion is one actionable insight learned by a device over time.
 type LearningSuggestion struct {
 	ID             string         `json:"id"`
 	Label          string         `json:"label"`
@@ -54,8 +52,7 @@ type LearningSuggestion struct {
 	Data           map[string]any `json:"data,omitempty"`
 }
 
-// LearningReport is the generic JSON-serializable learning state returned by any Driver
-// implementing the optional Learner interface.
+// LearningReport is the generic learning state returned by a Driver implementing Learner.
 type LearningReport struct {
 	Kind        string               `json:"kind"`
 	DisplayName string               `json:"display_name"`
@@ -64,10 +61,7 @@ type LearningReport struct {
 	Details     any                  `json:"details,omitempty"`
 }
 
-// Learner is an optional interface that any Aqara Driver can implement when the sensor
-// supports behavioral or environmental learning over time (e.g. doorway discovery, noise-floor
-// calibration, entry patterns). LumiCore automatically exposes /api/v1/devices/{did}/learning
-// endpoints and persists state for any Driver that implements Learner.
+// Learner is an optional interface for drivers that learn room or device behavior over time.
 type Learner interface {
 	LearningKind() string
 	Observe(did string, now time.Time, event any) (any, bool)
@@ -76,18 +70,18 @@ type Learner interface {
 	ResetLearned(did string) error
 }
 
-// Driver is the extension interface implemented by each Aqara product plugin (e.g. FP2, FP1E, U200, G4).
+// Driver is implemented by each device plugin (e.g. FP2, local2d, FP1E).
 type Driver interface {
 	Info() DriverInfo
 	Refresh(ctx context.Context, cloud *aqara.Client, did string) (RefreshResult, error)
 	HandleCommand(ctx context.Context, cloud *aqara.Client, did, command string, payload map[string]any) error
 }
 
-// Registry maps Aqara hardware model IDs (e.g. "PS-S02D") and driver names to Drivers.
+// Registry maps hardware model codes and driver names to registered Drivers.
 type Registry struct {
-	mu       sync.RWMutex
-	byName   map[string]Driver
-	byModel  map[string]Driver
+	mu      sync.RWMutex
+	byName  map[string]Driver
+	byModel map[string]Driver
 }
 
 // NewRegistry creates an empty device driver registry.
@@ -98,7 +92,18 @@ func NewRegistry() *Registry {
 	}
 }
 
-// Register adds a Driver and indexes all of its supported hardware model codes.
+// NewDefaultRegistry creates a Registry pre-populated with the provided drivers.
+func NewDefaultRegistry(drivers ...Driver) (*Registry, error) {
+	reg := NewRegistry()
+	for _, d := range drivers {
+		if err := reg.Register(d); err != nil {
+			return nil, err
+		}
+	}
+	return reg, nil
+}
+
+// Register adds a Driver and indexes its supported hardware model codes.
 func (r *Registry) Register(d Driver) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -112,15 +117,14 @@ func (r *Registry) Register(d Driver) error {
 	}
 	r.byName[name] = d
 	for _, m := range info.SupportedModels {
-		key := strings.ToUpper(strings.TrimSpace(m))
-		if key != "" {
+		if key := strings.ToUpper(strings.TrimSpace(m)); key != "" {
 			r.byModel[key] = d
 		}
 	}
 	return nil
 }
 
-// Resolve finds a driver by hardware model first, then explicit driver name, falling back to defaultName.
+// Resolve finds a driver by hardware model, explicit driver name, or defaultName.
 func (r *Registry) Resolve(model, driverName, defaultName string) (Driver, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -142,7 +146,7 @@ func (r *Registry) Resolve(model, driverName, defaultName string) (Driver, bool)
 	return nil, false
 }
 
-// AllInfo returns sorted DriverInfo entries for all registered Aqara drivers.
+// AllInfo returns sorted DriverInfo entries for all registered drivers.
 func (r *Registry) AllInfo() []DriverInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -150,11 +154,11 @@ func (r *Registry) AllInfo() []DriverInfo {
 	for _, d := range r.byName {
 		out = append(out, d.Info())
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	slices.SortFunc(out, func(a, b DriverInfo) int { return strings.Compare(a.Name, b.Name) })
 	return out
 }
 
-// AllSupportedModels returns the deduplicated sorted list of all Aqara hardware models supported.
+// AllSupportedModels returns the deduplicated sorted list of supported hardware models.
 func (r *Registry) AllSupportedModels() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -162,6 +166,25 @@ func (r *Registry) AllSupportedModels() []string {
 	for m := range r.byModel {
 		out = append(out, m)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
+}
+
+// Close closes every registered driver implementing io.Closer.
+func (r *Registry) Close() error {
+	r.mu.RLock()
+	drvs := make([]Driver, 0, len(r.byName))
+	for _, d := range r.byName {
+		drvs = append(drvs, d)
+	}
+	r.mu.RUnlock()
+	var firstErr error
+	for _, d := range drvs {
+		if c, ok := d.(io.Closer); ok {
+			if err := c.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }

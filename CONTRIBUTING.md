@@ -119,7 +119,37 @@ Any driver implementing `devices.Learner` automatically gets:
 - `POST /api/v1/devices/{did}/learning/apply`
 - `POST /api/v1/devices/{did}/learning/reset`
 
-See [`internal/devices/fp2/driver.go`](internal/devices/fp2/driver.go) for a complete reference implementation (`LearningKind() == "doorways"`).
+#### Lock-Free Channel Pattern for Stateful Learners (`internal/stream`)
+
+All stateful sensor processors and learners in LumiCore should use [`internal/stream.Store[S, Snap]`](internal/stream/store.go) instead of `sync.Mutex` / `sync.RWMutex`:
+
+```go
+type myState struct {
+    samples map[string]int
+}
+type mySnap struct {
+    reports map[string]devices.LearningReport
+}
+
+store := stream.NewStore(
+    myState{samples: make(map[string]int)},
+    func(s *myState) mySnap { /* build immutable snapshot */ },
+    stream.WithOnClose[myState, mySnap](func(s *myState) { /* flush to disk */ }),
+)
+
+// Stream updates into the single-owner channel (async via Send, or synchronous via Do):
+store.Send(func(s *myState) bool {
+    s.samples[did]++
+    return true // republish immutable snapshot via atomic.Pointer
+})
+
+// Concurrent HTTP/WS readers call Snapshot() with zero locks:
+rep := store.Snapshot().reports[did]
+```
+
+If your driver owns a `stream.Store`, implement `Close() error` (`io.Closer`); `devices.Registry.Close()` (invoked by `Server.Stop()`) will automatically drain and close it on shutdown.
+
+See [`internal/tracker/doors.go`](internal/tracker/doors.go) and [`internal/devices/fp2/driver.go`](internal/devices/fp2/driver.go) for the full reference implementation (`LearningKind() == "doorways"`).
 
 ### Step 3: Add Unit Tests & Run Checks
 

@@ -183,14 +183,8 @@ func (m *LeaseManager) RecordFailure() bool {
 		return false
 	}
 	m.breakerTrips++
-	shift := m.breakerTrips - 1
-	if shift > 6 {
-		shift = 6
-	}
-	backoff := m.cfg.BreakerBaseCooldown * time.Duration(1<<shift)
-	if backoff > m.cfg.BreakerMaxCooldown {
-		backoff = m.cfg.BreakerMaxCooldown
-	}
+	shift := min(m.breakerTrips-1, 6)
+	backoff := min(m.cfg.BreakerBaseCooldown*time.Duration(1<<shift), m.cfg.BreakerMaxCooldown)
 	jitter := 0.8 + rand.Float64()*0.4
 	m.breakerUntil = m.clock().Add(time.Duration(float64(backoff) * jitter))
 	m.consecErrors = 0

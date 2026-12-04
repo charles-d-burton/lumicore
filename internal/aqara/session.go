@@ -1,14 +1,13 @@
 package aqara
 
 import (
-	"encoding/json"
-	"errors"
-	"os"
-	"path/filepath"
+	"maps"
 	"sync"
+
+	"github.com/charles-d-burton/lumicore/internal/persist"
 )
 
-// Session represents persisted Aqara cloud credentials and device headers.
+// Session holds persisted Aqara cloud credentials and device headers.
 type Session struct {
 	PhoneID     string            `json:"phone_id,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
@@ -33,12 +32,7 @@ func (s *Session) Clone() *Session {
 		return nil
 	}
 	cp := *s
-	if s.Headers != nil {
-		cp.Headers = make(map[string]string, len(s.Headers))
-		for k, v := range s.Headers {
-			cp.Headers[k] = v
-		}
-	}
+	cp.Headers = maps.Clone(s.Headers)
 	return &cp
 }
 
@@ -56,15 +50,9 @@ func (st *SessionStore) Load() (*Session, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	data, err := os.ReadFile(st.path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
 	var s Session
-	if err := json.Unmarshal(data, &s); err != nil {
+	ok, err := persist.ReadJSON(st.path, &s)
+	if err != nil || !ok {
 		return nil, err
 	}
 	return &s, nil
@@ -73,46 +61,5 @@ func (st *SessionStore) Load() (*Session, error) {
 func (st *SessionStore) Save(s *Session) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-
-	dir := filepath.Dir(st.path)
-	if dir == "" {
-		dir = "."
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(s, "", " ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".session-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, st.path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return persist.WriteJSONAtomic(st.path, s)
 }

@@ -7,9 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/charles-d-burton/lumicore/internal/persist"
 )
 
 const (
@@ -175,8 +178,7 @@ func ValidateZone(z Zone, deviceID string, isNew bool) error {
 }
 
 func WireZone(z Zone, isNew bool) map[string]any {
-	blocks := make([]int, len(z.BlockList))
-	copy(blocks, z.BlockList)
+	blocks := slices.Clone(z.BlockList)
 	out := map[string]any{
 		"deviceId":   z.DeviceID,
 		"blockList":  blocks,
@@ -220,16 +222,7 @@ func WriteBackup(dir string, zones []Zone, now time.Time, reason string) (string
 		Reason:  reason,
 		Zones:   zones,
 	}
-	raw, err := json.MarshalIndent(payload, "", " ")
-	if err != nil {
-		return "", err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if err := persist.WriteJSONAtomic(path, payload); err != nil {
 		return "", err
 	}
 	return name, nil

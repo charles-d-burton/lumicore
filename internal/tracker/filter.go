@@ -1,8 +1,9 @@
 package tracker
 
 import (
+	"maps"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -168,7 +169,7 @@ func (f *PersonFilter) IngestWithDoor(now time.Time, raw []aqara.RawTarget, fast
 	defer f.mu.Unlock()
 
 	prevStable := f.stableCount
-	prevZones := cloneCounts(f.lastZoneCounts)
+	prevZones := maps.Clone(f.lastZoneCounts)
 	f.lastFrameAt = now
 	f.lastRawCount = len(raw)
 
@@ -200,7 +201,7 @@ func (f *PersonFilter) IngestWithDoor(now time.Time, raw []aqara.RawTarget, fast
 	for rid := range activeRIDSet {
 		activeRIDs = append(activeRIDs, rid)
 	}
-	sort.Ints(activeRIDs)
+	slices.Sort(activeRIDs)
 	f.lastActiveRIDs = activeRIDs
 
 	clusters := clusterTargets(valid, f.cfg.MinSeparationBlocks, f.zoneMap)
@@ -223,7 +224,7 @@ func (f *PersonFilter) IngestWithDoor(now time.Time, raw []aqara.RawTarget, fast
 	f.lastZoneCounts = zCounts
 	f.applyDwellLocked(now, len(clusters), fastExit)
 
-	return f.stableCount != prevStable || !countsEqual(prevZones, f.lastZoneCounts)
+	return f.stableCount != prevStable || !maps.Equal(prevZones, f.lastZoneCounts)
 }
 
 // EntranceBlocks returns the current Aqara RegionEntrance block set for door-aware tracking.
@@ -233,11 +234,7 @@ func (f *PersonFilter) EntranceBlocks() map[int]struct{} {
 	if f.zoneMap == nil || len(f.zoneMap.EntrBlocks) == 0 {
 		return nil
 	}
-	out := make(map[int]struct{}, len(f.zoneMap.EntrBlocks))
-	for b := range f.zoneMap.EntrBlocks {
-		out[b] = struct{}{}
-	}
-	return out
+	return maps.Clone(f.zoneMap.EntrBlocks)
 }
 
 // FilterValidTargets filters raw radar slots down to valid person targets outside interference/edge/ignored zones.
@@ -296,8 +293,8 @@ func (f *PersonFilter) Snapshot(did, cloudStatus string, available, streaming bo
 		RawTargetCount: f.lastRawCount,
 		ClusteredCount: f.lastClustered,
 		MultiplePeople: f.stableCount >= 2,
-		ZoneCounts:     cloneCounts(f.lastZoneCounts),
-		Clusters:       append([]Cluster(nil), f.lastClusters...),
+		ZoneCounts:     maps.Clone(f.lastZoneCounts),
+		Clusters:       slices.Clone(f.lastClusters),
 	}
 	if !f.lastFrameAt.IsZero() {
 		ts := f.lastFrameAt
@@ -351,7 +348,7 @@ func clusterTargets(targets []aqara.RawTarget, minSep float64, zm *aqara.ZoneMap
 	visited := make([]bool, n)
 	clusters := make([]Cluster, 0, n)
 
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if visited[i] {
 			continue
 		}
@@ -362,7 +359,7 @@ func clusterTargets(targets []aqara.RawTarget, minSep float64, zm *aqara.ZoneMap
 			cur := queue[0]
 			queue = queue[1:]
 			members = append(members, targets[cur])
-			for j := 0; j < n; j++ {
+			for j := range n {
 				if visited[j] {
 					continue
 				}
@@ -381,7 +378,7 @@ func clusterTargets(targets []aqara.RawTarget, minSep float64, zm *aqara.ZoneMap
 			sumR += m.Row
 			ids = append(ids, m.ID)
 		}
-		sort.Ints(ids)
+		slices.Sort(ids)
 		col := math.Round((sumC/float64(len(members)))*100) / 100
 		row := math.Round((sumR/float64(len(members)))*100) / 100
 
@@ -396,29 +393,9 @@ func clusterTargets(targets []aqara.RawTarget, minSep float64, zm *aqara.ZoneMap
 					}
 				}
 			}
-			sort.Strings(zNames)
+			slices.Sort(zNames)
 		}
 		clusters = append(clusters, Cluster{Col: col, Row: row, MemberIDs: ids, Zones: zNames})
 	}
 	return clusters
-}
-
-func cloneCounts(m map[string]int) map[string]int {
-	out := make(map[string]int, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
-func countsEqual(a, b map[string]int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
 }

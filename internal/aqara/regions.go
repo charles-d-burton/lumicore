@@ -3,6 +3,7 @@ package aqara
 import (
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -122,9 +123,7 @@ func IdentityFor(area string) (AppIdentity, bool) {
 		return AppIdentity{}, false
 	}
 	b := []byte(raw)
-	for i, j := 0, len(b)-1; i < j; i, j = i+1, j-1 {
-		b[i], b[j] = b[j], b[i]
-	}
+	slices.Reverse(b)
 	appid, appkey, found := strings.Cut(string(b), ":")
 	if !found || appid == "" || appkey == "" {
 		return AppIdentity{}, false
