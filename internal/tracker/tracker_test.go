@@ -830,6 +830,29 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	if adjSnap.Heatmap[22] == 0 {
 		t.Fatalf("expected inter-zone boundary doorway block 22 to score > 0, got %+v", adjSnap)
 	}
+
+	// 8. Established perimeter doorway strictly supersedes furniture even after 240s of standing dwell.
+	longStandBase := t0.Add(120 * time.Second)
+	for s := 0; s <= 240; s++ {
+		dlKit.ObserveFrame(kitDID, longStandBase.Add(time.Duration(s)*time.Second), []aqara.RawTarget{
+			{ID: 88, TargetType: 0, Col: 5.5, Row: 14.5},
+		}, nil)
+	}
+	dlKit.ObserveFrame(kitDID, longStandBase.Add(245*time.Second), nil, nil)
+	kitAfterStand := dlKit.Snapshot(kitDID)
+	kitLayoutAfterStand := dlKit.LayoutSnapshot(kitDID)
+	foundKitDoor := false
+	for _, sd := range kitAfterStand.SuggestedDoors {
+		for _, blk := range sd.Blocks {
+			if blk == kitDoor {
+				foundKitDoor = true
+			}
+		}
+	}
+	if !foundKitDoor {
+		t.Fatalf("expected established perimeter doorway block %d to supersede 240s dwell, got %+v", kitDoor, kitAfterStand)
+	}
+	assertNoDoorFurnitureOverlap(t, kitAfterStand, kitLayoutAfterStand, nil)
 }
 
 func assertNoDoorFurnitureOverlap(t *testing.T, doors tracker.DoorReport, layout tracker.LayoutReport, explicitDoors map[int]struct{}) {

@@ -19,19 +19,17 @@ func (st *doorState) blockScore(did string, d *persistedDeviceDoors, b int, outs
 	}
 	perim := st.isPerimeterBlock(did, d, b, outside)
 	dwell := d.DwellSeconds[b]
+	establishedDoor := d.HandoffHits[b] > 0 || d.EntryHits[b]+d.ExitHits[b] >= 3
 	if dwell >= doorMaxDwellSec && !st.isExplicitEntrance(did, b) {
 		if !perim {
 			return 0
 		}
-		if dwell >= doorRecordMaxDwellSec && d.HandoffHits[b] == 0 {
-			return 0
-		}
-		if raw < 6 || raw*12.0 < dwell {
+		if !establishedDoor {
 			return 0
 		}
 	}
-	if dwell > 10.0 {
-		raw *= math.Max(0.40, 1.0-(dwell/doorRecordMaxDwellSec)*0.60)
+	if dwell > 10.0 && !establishedDoor {
+		raw *= math.Max(0.50, 1.0-(dwell/doorRecordMaxDwellSec)*0.50)
 	}
 	if perim {
 		raw *= 1.4
