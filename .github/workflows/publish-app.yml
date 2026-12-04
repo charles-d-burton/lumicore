@@ -2,15 +2,7 @@ name: Publish LumiCore App Image
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-    paths:
-      - "cmd/**"
-      - "internal/**"
-      - "go.mod"
-      - "lumicore/**"
-      - "scripts/check-version.sh"
-      - ".github/workflows/publish-app.yml"
   workflow_dispatch:
 
 permissions:
