@@ -1,3 +1,11 @@
+## 0.7.0
+
+### Zone-Aware Doorway Discovery, Zero Furniture Overlap & Lock-Free Architecture
+- **No Doors in Zone Interiors:** Auto-door discovery now tracks all detection, edge, interference, and entrance zones and strictly rejects cells surrounded inside a detection zone (preventing false doorways in the middle of a bed or seating area while keeping real perimeter doorways).
+- **Zero Door/Furniture Overlap:** Enforced strict mutual exclusion across `SuggestedDoors`, `doors.Heatmap`, explicit `Entrance / Exit` zones, `Seating`, `Obstacles`, and `DwellHeatmap`, removed the handoff-hit exemption on seating dwell, and stopped 3×3 doorway halos from firing false transitions on adjacent seating/interior cells.
+- **Warmup Handoff Guard:** Late-join captures during occupancy-gated cloud warmup still emit cross-room transition events without polluting doorway heatmaps on mid-room spawn cells.
+- **Lock-Free Channel Architecture & Go 1.27:** Introduced a reusable `internal/stream.Store` actor + `atomic.Pointer` snapshot engine for `DoorLearner` and `ZoneCorrelator`, deduplicated persistence and 2D driver helpers, and upgraded the Go toolchain to 1.27.
+
 ## 0.6.0
 
 ### Universal 2D mmWave Presence Support (Any Local 2D Radar Sensor)

@@ -3,6 +3,15 @@
 All notable changes to **LumiCore** are documented in this file.
 *(The Home Assistant App changelog is also mirrored in [`lumicore/CHANGELOG.md`](lumicore/CHANGELOG.md) so Home Assistant Supervisor displays release notes directly in the Apps UI.)*
 
+## [0.7.0] - 2026-12-04
+
+### Fixed
+- **Zone-Aware Auto-Door Discovery:** `DoorLearner` now tracks detection, edge, interference, and entrance zones, disqualifying strictly interior detection-zone cells (such as the middle of a bed) and late-join occupancy-gated warmup handoff spawns from becoming doorways.
+- **Strict Door & Furniture Mutual Exclusion:** Eliminated all overlap between doors (`SuggestedDoors`, `doors.Heatmap`, explicit `Entrance / Exit` zones) and furniture (`Seating`, `Obstacles`, `DwellHeatmap`), removed the `HandoffHits` loophole on high-dwell seating cells, and prevented 3×3 learned-door halos from firing transitions on seating/interior cells.
+
+### Changed
+- **Lock-Free Channel State Engine (`internal/stream`):** Refactored `DoorLearner` and `ZoneCorrelator` onto a reusable single-owner channel actor with `atomic.Pointer` snapshots, shared atomic JSON persistence (`internal/persist`), deduplicated 2D driver helpers, and upgraded to Go 1.27.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added
