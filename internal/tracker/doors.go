@@ -295,6 +295,17 @@ func (st *doorState) recomputeZoneInterior(did string) {
 	edges := st.edgeBlocks[did]
 	interf := st.interfBlocks[did]
 	entr := st.doorZoneNames[did]
+	allDet := make(map[int]struct{})
+	for _, det := range detZones {
+		for b := range det {
+			allDet[b] = struct{}{}
+		}
+	}
+	isGridBorder := func(b int) bool {
+		r := (b - 1) / aqara.GridColumns
+		c := (b - 1) % aqara.GridColumns
+		return r == 0 || r == aqara.GridRows-1 || c == 0 || c == aqara.GridColumns-1
+	}
 	interior := make(map[int]struct{})
 	for _, det := range detZones {
 		for b := range det {
@@ -307,36 +318,43 @@ func (st *doorState) recomputeZoneInterior(did string) {
 			if _, ok := entr[b]; ok {
 				continue
 			}
-			r := (b - 1) / aqara.GridColumns
-			c := (b - 1) % aqara.GridColumns
-			if r == 0 || r == aqara.GridRows-1 || c == 0 || c == aqara.GridColumns-1 {
+			if isGridBorder(b) {
 				continue
 			}
-			allInSameZone := true
+			r := (b - 1) / aqara.GridColumns
+			c := (b - 1) % aqara.GridColumns
+			allSameZone := true
+			allDeepInterior := true
 			for _, off := range [][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
 				nb := aqara.BlockID(r+off[0], c+off[1])
 				if nb == 0 {
-					allInSameZone = false
+					allSameZone = false
+					allDeepInterior = false
 					break
 				}
 				if _, ok := edges[nb]; ok {
-					allInSameZone = false
+					allSameZone = false
+					allDeepInterior = false
 					break
 				}
 				if _, ok := interf[nb]; ok {
-					allInSameZone = false
+					allSameZone = false
+					allDeepInterior = false
 					break
 				}
 				if _, ok := entr[nb]; ok {
-					allInSameZone = false
+					allSameZone = false
+					allDeepInterior = false
 					break
 				}
 				if _, ok := det[nb]; !ok {
-					allInSameZone = false
-					break
+					allSameZone = false
+				}
+				if _, ok := allDet[nb]; !ok || isGridBorder(nb) {
+					allDeepInterior = false
 				}
 			}
-			if allInSameZone {
+			if allSameZone || allDeepInterior {
 				interior[b] = struct{}{}
 			}
 		}

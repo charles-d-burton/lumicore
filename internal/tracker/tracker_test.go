@@ -621,11 +621,11 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	doorPath := filepath.Join(t.TempDir(), "doors.json")
 	seedJSON := `{
 		"lumi1.54ef449884d4": {
-			"entry_hits": {"52": 1},
+			"entry_hits": {"51": 1, "52": 1},
 			"exit_hits": {"52": 4, "35": 1, "68": 2},
 			"handoff_hits": {"34": 2},
 			"dwell_seconds": {"19": 15, "35": 12, "67": 44, "68": 23, "82": 300, "83": 300, "84": 253},
-			"visited_blocks": {"19": 10, "34": 5, "35": 12, "52": 8, "67": 50, "68": 30, "82": 300, "83": 300, "84": 250},
+			"visited_blocks": {"19": 10, "34": 5, "35": 12, "51": 10, "52": 8, "67": 50, "68": 30, "82": 300, "83": 300, "84": 250},
 			"connected_rooms": {"34": {"Living Room": 2}},
 			"total_events": 3
 		}
@@ -641,8 +641,8 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	dl.SetZones(bedDID, zones)
 
 	rep := dl.Snapshot(bedDID)
-	if rep.Heatmap[34] != 0 || rep.Heatmap[35] != 0 {
-		t.Fatalf("expected middle-of-bed blocks 34 and 35 to have 0 door score, got heatmap=%v", rep.Heatmap)
+	if rep.Heatmap[34] != 0 || rep.Heatmap[35] != 0 || rep.Heatmap[51] != 0 {
+		t.Fatalf("expected interior blocks 34, 35, and 51 to have 0 door score, got heatmap=%v", rep.Heatmap)
 	}
 	if len(rep.SuggestedDoors) != 1 || len(rep.SuggestedDoors[0].Blocks) != 1 || rep.SuggestedDoors[0].Blocks[0] != 52 {
 		t.Fatalf("expected only perimeter doorway block 52 to be suggested, got %+v", rep.SuggestedDoors)

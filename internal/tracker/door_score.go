@@ -187,7 +187,7 @@ func (st *doorState) computeDoorReport(did string) DoorReport {
 		allBlocks[b] = struct{}{}
 	}
 	for b := range allBlocks {
-		if score := st.blockScore(did, d, b, outside, interiorObstacles); score > 0 {
+		if score := st.blockScore(did, d, b, outside, interiorObstacles); score >= 2 {
 			heatmap[b] = score
 			maxScore = max(maxScore, score)
 		}
