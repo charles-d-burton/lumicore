@@ -323,7 +323,9 @@ func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, en
 			addHitCapped(d.EntryHits, entryBlock, 1)
 			recorded = true
 		}
-		if tr.bornAfterWarm && entryBlock != tr.firstBlock && !st.isDoorCandidateDisqualified(did, d, tr.firstBlock, nil) {
+		if tr.bornAfterWarm && entryBlock != tr.firstBlock &&
+			st.isPerimeterBlock(did, d, tr.firstBlock, nil) &&
+			!st.isDoorCandidateDisqualified(did, d, tr.firstBlock, nil) {
 			addHitCapped(d.EntryHits, tr.firstBlock, 1)
 			recorded = true
 		}
@@ -337,7 +339,9 @@ func (st *doorState) finalizeTrack(did string, targetID int, tr *activeTrack, en
 			st.healDoorwayDwell(did, d, exitBlock)
 			recorded = true
 		}
-		if exitBlock != tr.lastBlock && !st.isDoorCandidateDisqualified(did, d, tr.lastBlock, nil) {
+		if exitBlock != tr.lastBlock &&
+			st.isPerimeterBlock(did, d, tr.lastBlock, nil) &&
+			!st.isDoorCandidateDisqualified(did, d, tr.lastBlock, nil) {
 			addHitCapped(d.ExitHits, tr.lastBlock, 1)
 			recorded = true
 		}
@@ -557,18 +561,7 @@ func (st *doorState) matchCrossRoomExit(ex recentExit) *TransitionEvent {
 func (st *doorState) applyHandoffCredit(ex recentExit, entryDID string, tr *activeTrack) {
 	entryName := st.roomLabel(entryDID)
 	dIn := st.ensure(entryDID)
-	if tr.bornAfterWarm {
-		if !st.isDoorCandidateDisqualified(entryDID, dIn, tr.firstBlock, nil) {
-			addHitCapped(dIn.HandoffHits, tr.firstBlock, 2)
-			st.healDoorwayDwell(entryDID, dIn, tr.firstBlock)
-			if dIn.ConnectedRooms[tr.firstBlock] == nil {
-				dIn.ConnectedRooms[tr.firstBlock] = make(map[string]int)
-			}
-			dIn.ConnectedRooms[tr.firstBlock][ex.name]++
-			st.dirty = true
-			st.markDirtyDevice(entryDID)
-		}
-	} else if tr.earlyTravel >= doorMinEndpointTravel {
+	if tr.earlyTravel >= doorMinEndpointTravel {
 		entryBlock := st.projectEntryBlock(entryDID, tr)
 		if st.isPerimeterBlock(entryDID, dIn, entryBlock, nil) && !st.isDoorCandidateDisqualified(entryDID, dIn, entryBlock, nil) {
 			addHitCapped(dIn.HandoffHits, entryBlock, 2)
@@ -581,7 +574,7 @@ func (st *doorState) applyHandoffCredit(ex recentExit, entryDID string, tr *acti
 			st.markDirtyDevice(entryDID)
 		}
 	} else {
-		// Defer warmup entry credit until the entering track actually walks inward.
+		// Defer entry handoff credit until the entering track actually walks inward from a perimeter doorway.
 		tr.pendingHandoffFrom = ex.name
 	}
 

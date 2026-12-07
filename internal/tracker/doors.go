@@ -29,9 +29,13 @@ const (
 	doorDwellCapSec           = 300.0
 	doorHitCap                = 100
 	doorVisitedCap            = 1000
-	doorDwellDecayStepSec     = 20.0
-	doorWalkDwellHealSec      = 10.0
-	doorDwellHeatmapMinSec    = 60.0
+	doorDwellDecayStepSec      = 20.0
+	doorWalkDwellHealSec       = 10.0
+	doorDwellHeatmapMinSec     = 60.0
+	doorMinHotBlockScore       = 6
+	doorMinPeakBlockScore      = 10
+	doorMinActiveBlockScore    = 10
+	doorMinSuggestedConfidence = 0.75
 )
 
 // SuggestedDoor is a clustered doorway learned from walking entries, exits, and handoffs.
@@ -367,15 +371,14 @@ func (st *doorState) recomputeZoneInterior(did string) {
 					allDeepInterior = false
 					break
 				}
-				if _, ok := interf[nb]; ok {
-					allSameZone = false
-					allDeepInterior = false
-					break
-				}
 				if _, ok := entr[nb]; ok {
 					allSameZone = false
 					allDeepInterior = false
 					break
+				}
+				if _, ok := interf[nb]; ok {
+					// Interior interference zones (e.g. ceiling fans) are not outer room walls.
+					continue
 				}
 				if _, ok := det[nb]; !ok {
 					allSameZone = false

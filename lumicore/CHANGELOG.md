@@ -1,3 +1,10 @@
+## 0.7.8
+
+### High-Confidence Perimeter-Only Doorways & Distinct Zone Colors
+- **No More Mid-Room Doors:** Auto-door discovery now strictly requires learned doorways to sit on the room's perimeter (grid border, next to an `Edge` wall, or along the outer walkable boundary) and uses a 4-ray room-enclosure check to eliminate false doors in open floor spaces, next to unwalked sofa/table gaps, or beside interior interference zones like ceiling fans — immediately cleaning up persisted mid-room hits on startup.
+- **High-Confidence Suspected Door Display (`>= 75%`):** Suspected door blocks on the 16×20 grid heatmap and in **Doors & Entrances** are now only displayed once a doorway reaches high confidence (`>= 75%` with a strong core peak), hiding low-confidence 1–2 hit noise while keeping secondary doors visible in multi-door rooms.
+- **Distinct Detection Zone Colors:** LumiCore Studio now assigns deterministic, higher-contrast colors across detection zones on the 16×20 grid.
+
 ## 0.7.5
 
 ### Open-Archway Transits & Ghost-Proof Furniture

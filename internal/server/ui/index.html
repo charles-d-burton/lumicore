@@ -525,9 +525,9 @@
 <script>
 (() => {
   const DETECTION_COLORS = [
-    "rgba(3,169,244,0.42)", "rgba(0,150,136,0.42)", "rgba(63,81,181,0.42)",
-    "rgba(156,39,176,0.38)", "rgba(76,175,80,0.40)", "rgba(233,30,99,0.38)",
-    "rgba(33,150,243,0.42)", "rgba(0,188,212,0.42)"
+    "rgba(3,169,244,0.42)", "rgba(76,175,80,0.42)", "rgba(255,193,7,0.42)",
+    "rgba(233,30,99,0.40)", "rgba(0,150,136,0.42)", "rgba(63,81,181,0.42)",
+    "rgba(139,195,74,0.42)", "rgba(0,188,212,0.42)"
   ];
   const REGION_NAMES = { 0: "Detection", 1: "Interference", 2: "Entrance", 3: "Edge" };
 
@@ -643,11 +643,27 @@
     return data;
   }
 
-  function zoneColor(z, idx) {
+  function buildZoneColorMap(zones) {
+    const det = (zones || [])
+      .filter((z) => z.regionType === 0)
+      .slice()
+      .sort((a, b) => (a.rangeId || 0) - (b.rangeId || 0) || (a.name || "").localeCompare(b.name || ""));
+    const map = new Map();
+    det.forEach((z, i) => {
+      map.set(z.rangeId || z.name || i, DETECTION_COLORS[i % DETECTION_COLORS.length]);
+    });
+    return map;
+  }
+
+  function zoneColor(z, idx, colorMap) {
     if (z.regionType === 1) return "rgba(219,68,55,0.45)";
     if (z.regionType === 2) return "rgba(255,152,0,0.46)";
     if (z.regionType === 3) return "rgba(158,158,158,0.36)";
-    return DETECTION_COLORS[(z.colorId || idx) % DETECTION_COLORS.length];
+    if (colorMap) {
+      const key = z.rangeId || z.name || idx;
+      if (colorMap.has(key)) return colorMap.get(key);
+    }
+    return DETECTION_COLORS[(idx || 0) % DETECTION_COLORS.length];
   }
 
   function buildGridDOM() {
@@ -949,7 +965,7 @@
 
     const list = $("doors-list");
     if (!suggested.length) {
-      list.innerHTML = '<div class="empty" style="padding:10px 4px;">Keep walking normally — doorways appear automatically after 2+ entries/exits.</div>';
+      list.innerHTML = '<div class="empty" style="padding:10px 4px;">Keep walking normally — suspected doorways appear automatically once confidence reaches 75%+.</div>';
       return;
     }
     list.innerHTML = "";
@@ -985,6 +1001,7 @@
       list.innerHTML = '<div class="empty">No zones loaded. Click Refresh to fetch from Aqara Cloud.</div>';
     } else {
       list.innerHTML = "";
+      const colorMap = buildZoneColorMap(zones);
       zones.forEach((z, idx) => {
         const row = document.createElement("div");
         const isEditing = editingZone && !editingZone.isNew && editingZone.rangeId === z.rangeId;
@@ -996,7 +1013,7 @@
         row.className = "zone-row" + (isEditing ? " active" : "");
         row.innerHTML = `
           <span style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
-            <i class="swatch" style="background:${zoneColor(z, idx)}"></i>
+            <i class="swatch" style="background:${zoneColor(z, idx, colorMap)}"></i>
             <span style="display:flex;flex-direction:column;min-width:0;">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;">${esc(z.name || REGION_NAMES[z.regionType] || "Zone")}</span>
               <span style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(subParts.join(" · "))}</span>
@@ -1108,11 +1125,12 @@
     if (!dev) return;
 
     const zones = dev.zones || [];
+    const colorMap = buildZoneColorMap(zones);
     // Paint non-edited zones first (edge -> interference -> entrance -> detection)
     const ordered = [...zones].sort((a, b) => b.regionType - a.regionType);
     ordered.forEach((z, idx) => {
       if (editingZone && !editingZone.isNew && editingZone.rangeId === z.rangeId) return;
-      const col = zoneColor(z, idx);
+      const col = zoneColor(z, idx, colorMap);
       for (const b of (z.blockList || [])) {
         if (b >= 1 && b <= 320) cells[b - 1].style.background = col;
       }
@@ -1133,7 +1151,7 @@
 
     // Paint currently edited zone on top with bright border
     if (editingZone) {
-      const col = zoneColor(editingZone, 0);
+      const col = zoneColor(editingZone, colorMap.size, colorMap);
       for (const b of editingZone.blocks) {
         if (b >= 1 && b <= 320) {
           cells[b - 1].style.background = col;
@@ -1142,19 +1160,24 @@
       }
     }
 
-    // Optional Door Discovery Heatmap overlay
-    if (showDoorHeatmap && dev.doors && dev.doors.heatmap) {
-      const hm = dev.doors.heatmap;
-      const vals = Object.values(hm);
+    // Optional Door Discovery Heatmap overlay (high-confidence suspected doorways only)
+    if (showDoorHeatmap && dev.doors) {
+      const hm = dev.doors.heatmap || {};
+      const highConfDoors = (dev.doors.suggested_doors || []).filter((sd) => (sd.confidence || 0) >= 0.75);
+      const allowedBlocks = new Set();
+      for (const sd of highConfDoors) {
+        for (const b of (sd.blocks || [])) allowedBlocks.add(b);
+      }
+      const vals = [...allowedBlocks].map((b) => hm[b] || 0).filter((v) => v > 0);
       const maxV = vals.length ? Math.max(...vals) : 1;
-      for (const [bStr, score] of Object.entries(hm)) {
-        const b = Number(bStr);
+      for (const b of allowedBlocks) {
+        const score = hm[b] || 0;
         if (b >= 1 && b <= 320 && score > 0) {
-          const alpha = (0.22 + 0.65 * (score / maxV)).toFixed(2);
+          const alpha = (0.28 + 0.59 * (score / maxV)).toFixed(2);
           cells[b - 1].style.background = `rgba(251, 146, 60, ${alpha})`;
         }
       }
-      for (const [idx, sd] of ((dev.doors.suggested_doors || []).entries())) {
+      for (const [idx, sd] of highConfDoors.entries()) {
         const lbl = document.createElement("div");
         lbl.className = "zone-label";
         lbl.style.background = "rgba(234, 88, 12, 0.85)";

@@ -9,7 +9,127 @@ import (
 	"github.com/charles-d-burton/lumicore/internal/aqara"
 )
 
-func (st *doorState) blockScore(did string, d *persistedDeviceDoors, b int, outside, interiorObstacles map[int]bool) int {
+type roomGeometry struct {
+	outside           map[int]bool
+	interiorObstacles map[int]bool
+	roomCells         map[int]bool
+}
+
+func isGridBorderBlock(b int) bool {
+	r := (b - 1) / aqara.GridColumns
+	c := (b - 1) % aqara.GridColumns
+	return r == 0 || r == aqara.GridRows-1 || c == 0 || c == aqara.GridColumns-1
+}
+
+func (st *doorState) roomGeometryFor(did string, d *persistedDeviceDoors) roomGeometry {
+	outside, interiorObstacles := st.layoutGeometry(did, d)
+	edges := st.edgeBlocks[did]
+	interf := st.interfBlocks[did]
+	roomCells := make(map[int]bool, len(d.VisitedBlocks)+len(interiorObstacles))
+	for b, v := range d.VisitedBlocks {
+		if v <= 0 {
+			continue
+		}
+		if _, ok := edges[b]; ok {
+			continue
+		}
+		if _, ok := interf[b]; ok {
+			continue
+		}
+		roomCells[b] = true
+	}
+	for b := range interiorObstacles {
+		roomCells[b] = true
+	}
+	for _, det := range st.detectionZones[did] {
+		for b := range det {
+			if isGridBorderBlock(b) {
+				continue
+			}
+			if _, ok := edges[b]; ok {
+				continue
+			}
+			if _, ok := interf[b]; ok {
+				continue
+			}
+			roomCells[b] = true
+		}
+	}
+	return roomGeometry{
+		outside:           outside,
+		interiorObstacles: interiorObstacles,
+		roomCells:         roomCells,
+	}
+}
+
+// isEnclosedInRoom reports whether (row, col) has known room floor in all four cardinal directions,
+// catching mid-room cells even when an unwalked sofa/table gap connects to the outer grid border.
+func isEnclosedInRoom(row, col int, roomCells map[int]bool) bool {
+	if len(roomCells) == 0 {
+		return false
+	}
+	hasN, hasNL, hasNR := false, false, false
+	hasS, hasSL, hasSR := false, false, false
+	for rr := 0; rr < aqara.GridRows; rr++ {
+		if rr < row {
+			if roomCells[aqara.BlockID(rr, col)] {
+				hasN = true
+			}
+			if col > 0 && roomCells[aqara.BlockID(rr, col-1)] {
+				hasNL = true
+			}
+			if col+1 < aqara.GridColumns && roomCells[aqara.BlockID(rr, col+1)] {
+				hasNR = true
+			}
+		} else if rr > row {
+			if roomCells[aqara.BlockID(rr, col)] {
+				hasS = true
+			}
+			if col > 0 && roomCells[aqara.BlockID(rr, col-1)] {
+				hasSL = true
+			}
+			if col+1 < aqara.GridColumns && roomCells[aqara.BlockID(rr, col+1)] {
+				hasSR = true
+			}
+		}
+	}
+	if !(hasN || (hasNL && hasNR)) || !(hasS || (hasSL && hasSR)) {
+		return false
+	}
+
+	hasW, hasWU, hasWD := false, false, false
+	hasE, hasEU, hasED := false, false, false
+	for cc := 0; cc < aqara.GridColumns; cc++ {
+		if cc < col {
+			if roomCells[aqara.BlockID(row, cc)] {
+				hasW = true
+			}
+			if row > 0 && roomCells[aqara.BlockID(row-1, cc)] {
+				hasWU = true
+			}
+			if row+1 < aqara.GridRows && roomCells[aqara.BlockID(row+1, cc)] {
+				hasWD = true
+			}
+		} else if cc > col {
+			if roomCells[aqara.BlockID(row, cc)] {
+				hasE = true
+			}
+			if row > 0 && roomCells[aqara.BlockID(row-1, cc)] {
+				hasEU = true
+			}
+			if row+1 < aqara.GridRows && roomCells[aqara.BlockID(row+1, cc)] {
+				hasED = true
+			}
+		}
+	}
+	return (hasW || (hasWU && hasWD)) && (hasE || (hasEU && hasED))
+}
+
+func (st *doorState) blockScore(did string, d *persistedDeviceDoors, b int, geom *roomGeometry) int {
+	var interiorObstacles map[int]bool
+	if geom != nil {
+		interiorObstacles = geom.interiorObstacles
+	}
 	if st.isDoorCandidateDisqualified(did, d, b, interiorObstacles) {
 		return 0
 	}
@@ -17,13 +137,13 @@ func (st *doorState) blockScore(did string, d *persistedDeviceDoors, b int, outs
 	if raw <= 0 {
 		return 0
 	}
-	perim := st.isPerimeterBlock(did, d, b, outside)
+	perim := st.isPerimeterBlock(did, d, b, geom)
+	if !perim && !st.isExplicitEntrance(did, b) {
+		return 0
+	}
 	dwell := d.DwellSeconds[b]
 	establishedDoor := d.HandoffHits[b] > 0 || d.EntryHits[b]+d.ExitHits[b] >= 3
 	if dwell >= doorMaxDwellSec && !st.isExplicitEntrance(did, b) {
-		if !perim {
-			return 0
-		}
 		if !establishedDoor {
 			return 0
 		}
@@ -52,7 +172,10 @@ func (st *doorState) healDoorwayDwell(did string, d *persistedDeviceDoors, b int
 	}
 }
 
-func (st *doorState) isPerimeterBlock(did string, d *persistedDeviceDoors, b int, outside map[int]bool) bool {
+func (st *doorState) isPerimeterBlock(did string, d *persistedDeviceDoors, b int, geom *roomGeometry) bool {
+	if st.isExplicitEntrance(did, b) {
+		return true
+	}
 	if st.isZoneInterior(did, b) {
 		return false
 	}
@@ -62,6 +185,7 @@ func (st *doorState) isPerimeterBlock(did string, d *persistedDeviceDoors, b int
 		return true
 	}
 	edges := st.edgeBlocks[did]
+	touchesOutside := false
 	for _, off := range [][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
 		nb := aqara.BlockID(row+off[0], col+off[1])
 		if nb == 0 {
@@ -70,15 +194,21 @@ func (st *doorState) isPerimeterBlock(did string, d *persistedDeviceDoors, b int
 		if _, ok := edges[nb]; ok {
 			return true
 		}
-		if outside != nil {
-			if outside[nb] {
-				return true
+		if geom != nil && geom.outside != nil {
+			if geom.outside[nb] {
+				touchesOutside = true
 			}
 		} else if d.VisitedBlocks[nb] == 0 {
-			return true
+			touchesOutside = true
 		}
 	}
-	return false
+	if !touchesOutside {
+		return false
+	}
+	if geom != nil && isEnclosedInRoom(row, col, geom.roomCells) {
+		return false
+	}
+	return true
 }
 
 func (st *doorState) isDoorBlock(did string, block int, entranceBlocks map[int]struct{}) bool {
@@ -92,12 +222,15 @@ func (st *doorState) isDoorBlock(did string, block int, entranceBlocks map[int]s
 	if d == nil {
 		return false
 	}
-	outside, interiorObstacles := st.layoutGeometry(did, d)
-	// Prevent a nearby doorway's 3x3 halo from classifying zone-interior or furniture cells as doors.
-	if st.isDoorCandidateDisqualified(did, d, block, interiorObstacles) {
+	geom := st.roomGeometryFor(did, d)
+	// Prevent a nearby doorway's 3x3 halo from classifying zone-interior, mid-room, or furniture cells as doors.
+	if st.isDoorCandidateDisqualified(did, d, block, geom.interiorObstacles) {
 		return false
 	}
-	if d.DwellSeconds[block] >= doorMaxDwellSec && st.blockScore(did, d, block, outside, interiorObstacles) < 5 {
+	if !st.isPerimeterBlock(did, d, block, &geom) {
+		return false
+	}
+	if d.DwellSeconds[block] >= doorMaxDwellSec && st.blockScore(did, d, block, &geom) < doorMinActiveBlockScore {
 		return false
 	}
 	row := (block - 1) / aqara.GridColumns
@@ -108,7 +241,7 @@ func (st *doorState) isDoorBlock(did string, block int, entranceBlocks map[int]s
 			if nb == 0 {
 				continue
 			}
-			if st.blockScore(did, d, nb, outside, interiorObstacles) >= 5 {
+			if st.blockScore(did, d, nb, &geom) >= doorMinActiveBlockScore {
 				return true
 			}
 		}
@@ -187,9 +320,8 @@ func (st *doorState) computeDoorReport(did string) DoorReport {
 		return DoorReport{}
 	}
 
-	outside, interiorObstacles := st.layoutGeometry(did, d)
-	heatmap := make(map[int]int)
-	maxScore := 0
+	geom := st.roomGeometryFor(did, d)
+	scores := make(map[int]int)
 	allBlocks := make(map[int]struct{})
 	for b := range d.EntryHits {
 		allBlocks[b] = struct{}{}
@@ -201,42 +333,29 @@ func (st *doorState) computeDoorReport(did string) DoorReport {
 		allBlocks[b] = struct{}{}
 	}
 	for b := range allBlocks {
-		if score := st.blockScore(did, d, b, outside, interiorObstacles); score >= 2 {
-			heatmap[b] = score
-			maxScore = max(maxScore, score)
+		if score := st.blockScore(did, d, b, &geom); score >= doorMinHotBlockScore {
+			scores[b] = score
 		}
 	}
-
-	if maxScore < 3 {
-		for b := range heatmap {
-			if d.DwellSeconds[b] >= doorDwellHeatmapMinSec && !st.isExplicitEntrance(did, b) {
-				delete(heatmap, b)
-			}
-		}
-		return DoorReport{TotalEvents: d.TotalEvents, Heatmap: heatmap}
+	if len(scores) == 0 {
+		return DoorReport{TotalEvents: d.TotalEvents}
 	}
 
-	thresh := max(int(math.Ceil(float64(maxScore)*0.40)), 3)
-	hot := make(map[int]bool)
-	for b, s := range heatmap {
-		if s >= thresh {
-			hot[b] = true
-		}
-	}
-
-	visited := make(map[int]bool)
+	visited := make(map[int]bool, len(scores))
 	var doors []SuggestedDoor
-	for b := range hot {
+	for b := range scores {
 		if visited[b] {
 			continue
 		}
 		queue := []int{b}
 		visited[b] = true
 		var comp []int
+		compMax := 0
 		for len(queue) > 0 {
 			cur := queue[0]
 			queue = queue[1:]
 			comp = append(comp, cur)
+			compMax = max(compMax, scores[cur])
 			r := (cur - 1) / aqara.GridColumns
 			c := (cur - 1) % aqara.GridColumns
 			for dr := -1; dr <= 1; dr++ {
@@ -245,16 +364,26 @@ func (st *doorState) computeDoorReport(did string) DoorReport {
 						continue
 					}
 					nb := aqara.BlockID(r+dr, c+dc)
-					if nb > 0 && hot[nb] && !visited[nb] {
+					if nb > 0 && scores[nb] > 0 && !visited[nb] {
 						visited[nb] = true
 						queue = append(queue, nb)
 					}
 				}
 			}
 		}
+
+		// Trim weak fringe blocks relative to this doorway cluster's own peak so secondary doorways stay intact.
+		compThresh := max(doorMinHotBlockScore, int(math.Ceil(float64(compMax)*0.40)))
+		trimmed := comp[:0]
+		for _, cb := range comp {
+			if scores[cb] >= compThresh {
+				trimmed = append(trimmed, cb)
+			}
+		}
+		comp = trimmed
 		slices.SortFunc(comp, func(a, b int) int {
-			if heatmap[a] != heatmap[b] {
-				return cmp.Compare(heatmap[b], heatmap[a])
+			if scores[a] != scores[b] {
+				return cmp.Compare(scores[b], scores[a])
 			}
 			return cmp.Compare(a, b)
 		})
@@ -264,7 +393,7 @@ func (st *doorState) computeDoorReport(did string) DoorReport {
 		slices.Sort(comp)
 
 		var sumC, sumR float64
-		var entries, exits, handoffs, totalScore int
+		var entries, exits, handoffs, totalScore, peakScore int
 		rooms := make(map[string]struct{})
 		for _, cb := range comp {
 			sumC += float64((cb-1)%aqara.GridColumns) + 0.5
@@ -272,11 +401,18 @@ func (st *doorState) computeDoorReport(did string) DoorReport {
 			entries += d.EntryHits[cb]
 			exits += d.ExitHits[cb]
 			handoffs += d.HandoffHits[cb]
-			totalScore += heatmap[cb]
+			sc := scores[cb]
+			totalScore += sc
+			peakScore = max(peakScore, sc)
 			for rName := range d.ConnectedRooms[cb] {
 				rooms[rName] = struct{}{}
 			}
 		}
+		confidence := round2(math.Min(0.99, float64(totalScore)/32.0))
+		if confidence < doorMinSuggestedConfidence || peakScore < doorMinPeakBlockScore {
+			continue
+		}
+
 		connRooms := make([]string, 0, len(rooms))
 		for rName := range rooms {
 			connRooms = append(connRooms, rName)
@@ -291,7 +427,7 @@ func (st *doorState) computeDoorReport(did string) DoorReport {
 			ExitHits:       exits,
 			HandoffHits:    handoffs,
 			ConnectedRooms: connRooms,
-			Confidence:     round2(math.Min(0.99, float64(totalScore)/32.0)),
+			Confidence:     confidence,
 		})
 	}
 
@@ -304,19 +440,14 @@ func (st *doorState) computeDoorReport(did string) DoorReport {
 		return cmp.Compare(a.Blocks[0], b.Blocks[0])
 	})
 
-	suggestedBlocks := make(map[int]struct{})
-	for _, sd := range doors {
-		for _, b := range sd.Blocks {
-			suggestedBlocks[b] = struct{}{}
-		}
-	}
-	// Omit non-suggested cells with >= doorDwellHeatmapMinSec dwell so door and furniture heatmaps never overlap.
-	for b := range heatmap {
-		if _, ok := suggestedBlocks[b]; ok {
-			continue
-		}
-		if d.DwellSeconds[b] >= doorDwellHeatmapMinSec && !st.isExplicitEntrance(did, b) {
-			delete(heatmap, b)
+	// Only expose suspected door blocks in Heatmap when they belong to a high-confidence SuggestedDoor.
+	var heatmap map[int]int
+	if len(doors) > 0 {
+		heatmap = make(map[int]int)
+		for _, sd := range doors {
+			for _, b := range sd.Blocks {
+				heatmap[b] = scores[b]
+			}
 		}
 	}
 

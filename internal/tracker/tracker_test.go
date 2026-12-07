@@ -359,9 +359,10 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 	if bedRep.TotalEvents != 2 || len(bedRep.SuggestedDoors) == 0 {
 		t.Fatalf("expected Bedroom doorway to be suggested, got %+v", bedRep)
 	}
-	doorBlock := aqara.BlockID(2, 1)
-	if bedRep.Heatmap[doorBlock] < 4 {
-		t.Fatalf("expected high doorway score at block %d, got heatmap=%v", doorBlock, bedRep.Heatmap)
+	// Exit from (6.5,6.5) -> (1.5,2.5) projects cleanly onto the grid-border doorway at (row 1, col 0) = block 17.
+	doorBlock := aqara.BlockID(1, 0)
+	if bedRep.Heatmap[doorBlock] < 24 || bedRep.SuggestedDoors[0].Confidence < 0.75 {
+		t.Fatalf("expected high-confidence doorway score at block %d, got report=%+v", doorBlock, bedRep)
 	}
 	foundKitchenPortal := false
 	for _, sd := range bedRep.SuggestedDoors {
@@ -386,44 +387,51 @@ func TestDoorLearnerHeatmapPortalsAndFastExit(t *testing.T) {
 	deskBlock := aqara.BlockID(6, 6)
 	dlDesk := tracker.NewDoorLearner("")
 	defer dlDesk.Close()
-	dlDesk.MarkStreamStarted(bedDID, t0) // track born at t0+1s is within 4s warmup!
-	for sec := 1; sec <= 30; sec++ {
-		dlDesk.ObserveFrame(bedDID, t0.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{{ID: 5, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
+	for i := range 5 {
+		walkBase := t0.Add(time.Duration(i*60) * time.Second)
+		dlDesk.MarkStreamStarted(bedDID, walkBase) // track born at +1s is within 4s warmup!
+		for sec := 1; sec <= 30; sec++ {
+			dlDesk.ObserveFrame(bedDID, walkBase.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{{ID: 5 + i, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
+		}
+		// Stand up at +31s and walk to door (1.5, 2.5) by +34s, then vanish
+		dlDesk.ObserveFrame(bedDID, walkBase.Add(32*time.Second), []aqara.RawTarget{{ID: 5 + i, TargetType: 0, Col: 4.0, Row: 4.5}}, nil)
+		dlDesk.ObserveFrame(bedDID, walkBase.Add(34*time.Second), []aqara.RawTarget{{ID: 5 + i, TargetType: 0, Col: 1.5, Row: 2.5}}, nil)
+		dlDesk.ObserveFrame(bedDID, walkBase.Add(37*time.Second), nil, nil)
 	}
-	// Stand up at t0+31s and walk to door (1.5, 2.5) by t0+34s, then vanish
-	dlDesk.ObserveFrame(bedDID, t0.Add(32*time.Second), []aqara.RawTarget{{ID: 5, TargetType: 0, Col: 4.0, Row: 4.5}}, nil)
-	dlDesk.ObserveFrame(bedDID, t0.Add(34*time.Second), []aqara.RawTarget{{ID: 5, TargetType: 0, Col: 1.5, Row: 2.5}}, nil)
-	dlDesk.ObserveFrame(bedDID, t0.Add(37*time.Second), nil, nil)
 	deskRep := dlDesk.Snapshot(bedDID)
 	if deskRep.Heatmap[deskBlock] != 0 {
 		t.Fatalf("desk block %d should have 0 door score due to warmup+dwell rejection, got %d", deskBlock, deskRep.Heatmap[deskBlock])
 	}
-	if deskRep.Heatmap[doorBlock] == 0 {
-		t.Fatalf("expected door block %d to receive exit score, got heatmap=%v", doorBlock, deskRep.Heatmap)
+	deskDoorBlock := aqara.BlockID(2, 0)
+	if deskRep.Heatmap[deskDoorBlock] == 0 || len(deskRep.SuggestedDoors) == 0 {
+		t.Fatalf("expected high-confidence door block %d to appear in heatmap, got %+v", deskDoorBlock, deskRep)
 	}
 
-	// 4b. Sitting in a cell that previously picked up door hits actively decays those hits to 0,
-	// while absence of data does NOT decay a real doorway.
+	// 4b. Sitting in a cell that previously picked up tentative door hits actively decays those hits to 0,
+	// preventing stale hits from accumulating into a false doorway later.
 	dlDecay := tracker.NewDoorLearner("")
 	defer dlDecay.Close()
+	// 1 walk logs tentative ExitHits at the projected exit cell (row 2, col 2) — below high confidence.
 	dlDecay.ObserveFrame(bedDID, t0, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
 	dlDecay.ObserveFrame(bedDID, t0.Add(2*time.Second), []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 3.5, Row: 3.5}}, nil)
 	dlDecay.ObserveFrame(bedDID, t0.Add(5*time.Second), nil, nil)
-	beforeDecay := dlDecay.Snapshot(bedDID)
-	if len(beforeDecay.Heatmap) == 0 {
-		t.Fatalf("expected initial door heatmap hits before sitting")
+	if before := dlDecay.Snapshot(bedDID); len(before.Heatmap) != 0 || len(before.SuggestedDoors) != 0 {
+		t.Fatalf("single low-confidence walk should not display suspected door blocks, got %+v", before)
 	}
-	// Sit on every heated cell for 90s -> sustained sitting dwell erodes hits down to 0
-	for b := range beforeDecay.Heatmap {
-		c := float64((b-1)%aqara.GridColumns) + 0.5
-		r := float64((b-1)/aqara.GridColumns) + 0.5
-		baseSit := t0.Add(10 * time.Second)
-		for sec := 0; sec <= 90; sec++ {
-			dlDecay.ObserveFrame(bedDID, baseSit.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{{ID: 99, TargetType: 0, Col: c, Row: r}}, nil)
+	// Walk to and sit on (2.5, 2.5) and (3.5, 3.5) for 100s -> sustained sitting dwell erodes tentative hits back to 0.
+	for idx, pt := range [][2]float64{{2.5, 2.5}, {3.5, 3.5}} {
+		baseSit := t0.Add(time.Duration(10+idx*120) * time.Second)
+		dlDecay.ObserveFrame(bedDID, baseSit.Add(-2*time.Second), []aqara.RawTarget{{ID: 90 + idx, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
+		for sec := 0; sec <= 100; sec++ {
+			dlDecay.ObserveFrame(bedDID, baseSit.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{{ID: 90 + idx, TargetType: 0, Col: pt[0], Row: pt[1]}}, nil)
 		}
+		dlDecay.ObserveFrame(bedDID, baseSit.Add(105*time.Second), nil, nil)
 	}
-	if afterDecay := dlDecay.Snapshot(bedDID); len(afterDecay.Heatmap) != 0 {
-		t.Fatalf("expected active sitting dwell to erode heatmap hits to empty, got %v", afterDecay.Heatmap)
+	if afterDecay := dlDecay.Snapshot(bedDID); len(afterDecay.Heatmap) != 0 || len(afterDecay.SuggestedDoors) != 0 {
+		t.Fatalf("expected active sitting dwell to keep heatmap empty, got %+v", afterDecay)
+	}
+	if layoutDecay := dlDecay.LayoutSnapshot(bedDID); len(layoutDecay.Seating) == 0 {
+		t.Fatalf("expected sustained sitting cell to be classified as seating after dwell decay")
 	}
 
 	// 5. Door-aware fastExit drops count in DwellDecrease/4 (2s instead of 8s)
@@ -625,13 +633,13 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	doorPath := filepath.Join(t.TempDir(), "doors.json")
 	seedJSON := `{
 		"lumi1.54ef449884d4": {
-			"entry_hits": {"51": 1, "52": 1},
-			"exit_hits": {"52": 4, "35": 1, "68": 2},
-			"handoff_hits": {"34": 2},
+			"entry_hits": {"51": 4, "52": 3},
+			"exit_hits": {"52": 8, "35": 8, "68": 2},
+			"handoff_hits": {"34": 8},
 			"dwell_seconds": {"19": 15, "35": 12, "67": 44, "68": 23, "82": 300, "83": 300, "84": 253},
 			"visited_blocks": {"19": 10, "34": 5, "35": 12, "51": 10, "52": 8, "67": 50, "68": 30, "82": 300, "83": 300, "84": 250},
-			"connected_rooms": {"34": {"Living Room": 2}},
-			"total_events": 3
+			"connected_rooms": {"34": {"Living Room": 8}},
+			"total_events": 10
 		}
 	}`
 	if err := os.WriteFile(doorPath, []byte(seedJSON), 0o600); err != nil {
@@ -757,8 +765,8 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 		{DeviceID: kitDID, RangeID: 103, Name: "Boundary", RegionType: aqara.RegionEdge, BlockList: kitEdge},
 	})
 	kitDoor := aqara.BlockID(14, 5) // block 230
-	// Two walks exiting at block 230
-	for i := range 2 {
+	// Five walks exiting at block 230 to reach high confidence (>= 0.75)
+	for i := range 5 {
 		b := t0.Add(time.Duration(i*15) * time.Second)
 		dlKit.ObserveFrame(kitDID, b, []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 5.5, Row: 10.5}}, nil)
 		dlKit.ObserveFrame(kitDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 5.5, Row: 14.5}}, nil)
@@ -766,7 +774,7 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	}
 	// Pause at the doorway 3 times for 10s each (opening door / brief chat / exit linger)
 	for p := range 3 {
-		pBase := t0.Add(time.Duration(40+p*20) * time.Second)
+		pBase := t0.Add(time.Duration(90+p*20) * time.Second)
 		for s := 0; s <= 10; s++ {
 			dlKit.ObserveFrame(kitDID, pBase.Add(time.Duration(s)*time.Second), []aqara.RawTarget{{ID: 50 + p, TargetType: 0, Col: 5.5, Row: 14.5}}, nil)
 		}
@@ -774,7 +782,7 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	}
 	kitDoors := dlKit.Snapshot(kitDID)
 	kitLayout := dlKit.LayoutSnapshot(kitDID)
-	if kitDoors.Heatmap[kitDoor] < 3 || len(kitDoors.SuggestedDoors) == 0 {
+	if kitDoors.Heatmap[kitDoor] < 24 || len(kitDoors.SuggestedDoors) == 0 {
 		t.Fatalf("brief doorway pauses should not erase kitchen doorway block %d, got %+v", kitDoor, kitDoors)
 	}
 	if len(kitLayout.Seating) != 0 {
@@ -798,7 +806,7 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	dlHeal := tracker.NewDoorLearner(stalePath)
 	defer dlHeal.Close()
 	dlHeal.SetZones(bedDID, zones)
-	for i := range 3 {
+	for i := range 5 {
 		b := t0.Add(time.Duration(i*15) * time.Second)
 		dlHeal.ObserveFrame(bedDID, b, []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 0.5, Row: 3.5}}, nil)
 		dlHeal.ObserveFrame(bedDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 3.5, Row: 3.5}}, nil)
@@ -827,7 +835,7 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 		{DeviceID: livDID, RangeID: 1, Name: "LivingArea", RegionType: aqara.RegionDetection, BlockList: []int{5, 6, 21, 22, 37, 38}},
 		{DeviceID: livDID, RangeID: 2, Name: "Cat Desk", RegionType: aqara.RegionDetection, BlockList: []int{23, 24, 39, 40}},
 	})
-	for i := range 2 {
+	for i := range 5 {
 		b := t0.Add(time.Duration(i*15) * time.Second)
 		dlAdj.ObserveFrame(livDID, b, []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 5.5, Row: 5.5}}, nil)
 		dlAdj.ObserveFrame(livDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 5.5, Row: 1.5}}, nil)
@@ -839,7 +847,7 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	}
 
 	// 8. Established perimeter doorway strictly supersedes furniture even after 240s of standing dwell.
-	longStandBase := t0.Add(120 * time.Second)
+	longStandBase := t0.Add(180 * time.Second)
 	for s := 0; s <= 240; s++ {
 		dlKit.ObserveFrame(kitDID, longStandBase.Add(time.Duration(s)*time.Second), []aqara.RawTarget{
 			{ID: 88, TargetType: 0, Col: 5.5, Row: 14.5},
@@ -877,7 +885,7 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	}
 
 	// 10. Open-archway transit (Living Room -> occupancy-gated Kitchen within 1s, BEFORE Living Room's
-	// 2.5s doorTrackTimeout expires) must emit a cross-room handoff and learn portals on BOTH rooms.
+	// 2.5s doorTrackTimeout expires) must emit a cross-room handoff immediately and learn high-confidence portals.
 	dlArch := tracker.NewDoorLearner("")
 	defer dlArch.Close()
 	dlArch.SetRoomName(livDID, "Living Room")
@@ -889,17 +897,26 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 	dlArch.SetTransitionCallback(func(ev tracker.TransitionEvent) {
 		archEvents = append(archEvents, ev)
 	})
-	// Walk across Living Room toward Kitchen archway (10.5, 8.5 -> 5.5, 1.5), last seen at t0+2s
-	dlArch.ObserveFrame(livDID, t0, []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 10.5, Row: 8.5}}, nil)
-	dlArch.ObserveFrame(livDID, t0.Add(2*time.Second), []aqara.RawTarget{{ID: 1, TargetType: 0, Col: 5.5, Row: 1.5}}, nil)
-	// Occupancy-gated Kitchen stream wakes at t0+2.5s and sees person enter at t0+3s (BEFORE Living Room's 2.5s timeout at t0+4.5s!)
-	dlArch.MarkStreamStarted(kitDID, t0.Add(2500*time.Millisecond))
-	dlArch.ObserveFrame(kitDID, t0.Add(3*time.Second), []aqara.RawTarget{{ID: 2, TargetType: 0, Col: 5.5, Row: 14.5}}, nil)
-	// Living Room stops seeing target and times out at t0+5s -> must match already-entered Kitchen track!
-	dlArch.ObserveFrame(livDID, t0.Add(5*time.Second), nil, nil)
-	// Person continues walking inward in Kitchen (earlyTravel >= 1.4 blocks) -> flushes deferred warmup handoff credit
-	dlArch.ObserveFrame(kitDID, t0.Add(5500*time.Millisecond), []aqara.RawTarget{{ID: 2, TargetType: 0, Col: 5.5, Row: 11.5}}, nil)
-	dlArch.ObserveFrame(kitDID, t0.Add(9*time.Second), nil, nil)
+	for i := range 3 {
+		base := t0.Add(time.Duration(i*30) * time.Second)
+		// Walk across Living Room toward Kitchen archway (10.5, 8.5 -> 5.5, 1.5), last seen at base+2s
+		dlArch.ObserveFrame(livDID, base, []aqara.RawTarget{{ID: 1 + i*2, TargetType: 0, Col: 10.5, Row: 8.5}}, nil)
+		dlArch.ObserveFrame(livDID, base.Add(2*time.Second), []aqara.RawTarget{{ID: 1 + i*2, TargetType: 0, Col: 5.5, Row: 1.5}}, nil)
+		// Occupancy-gated Kitchen stream wakes at base+2.5s and sees person enter at base+3s (BEFORE Living Room's 2.5s timeout!)
+		dlArch.MarkStreamStarted(kitDID, base.Add(2500*time.Millisecond))
+		dlArch.ObserveFrame(kitDID, base.Add(3*time.Second), []aqara.RawTarget{{ID: 2 + i*2, TargetType: 0, Col: 5.5, Row: 14.5}}, nil)
+		// Living Room stops seeing target and times out at base+5s -> must match already-entered Kitchen track!
+		dlArch.ObserveFrame(livDID, base.Add(5*time.Second), nil, nil)
+		// Person continues walking inward in Kitchen (earlyTravel >= 1.4 blocks) -> flushes deferred warmup handoff credit
+		dlArch.ObserveFrame(kitDID, base.Add(5500*time.Millisecond), []aqara.RawTarget{{ID: 2 + i*2, TargetType: 0, Col: 5.5, Row: 11.5}}, nil)
+		dlArch.ObserveFrame(kitDID, base.Add(9*time.Second), nil, nil)
+		if i == 0 {
+			// Single transit should emit transition immediately, but stay below high-confidence display floor.
+			if early := dlArch.Snapshot(kitDID); len(early.SuggestedDoors) != 0 || len(early.Heatmap) != 0 {
+				t.Fatalf("single transit should stay below high-confidence door display threshold, got %+v", early)
+			}
+		}
+	}
 
 	foundLivToKit := false
 	for _, ev := range archEvents {
@@ -911,8 +928,8 @@ func TestDoorLearnerRejectsZoneInteriorAndNeverOverlapsFurniture(t *testing.T) {
 		t.Fatalf("expected Living Room -> Kitchen room_transition even when Kitchen entered before 2.5s timeout, got %+v", archEvents)
 	}
 	kitArchDoors := dlArch.Snapshot(kitDID)
-	if len(kitArchDoors.SuggestedDoors) == 0 {
-		t.Fatalf("expected occupancy-gated Kitchen to learn doorway portal from Living Room transit, got %+v", kitArchDoors)
+	if len(kitArchDoors.SuggestedDoors) == 0 || kitArchDoors.SuggestedDoors[0].Confidence < 0.75 {
+		t.Fatalf("expected occupancy-gated Kitchen to learn high-confidence doorway portal from Living Room transit, got %+v", kitArchDoors)
 	}
 
 	// 11. ResetFurniture clears seating dwell while preserving learned doors.
@@ -1044,6 +1061,240 @@ func TestTrackerHelperCoverage(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 	cancel()
 	lt.Stop()
+}
+
+func TestDoorLearnerRejectsMidRoomAndRequiresHighConfidence(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	// 1. Open room without detection zones: mid-room dropouts surrounded by walked floor NEVER become doors,
+	// even after 10 repeated exits at the exact same mid-room cell.
+	openDID := "lumi1.openroom0001"
+	dlOpen := tracker.NewDoorLearner("")
+	defer dlOpen.Close()
+	sec := 0
+	for r := 2; r <= 11; r++ {
+		for c := 2; c <= 11; c++ {
+			dlOpen.ObserveFrame(openDID, t0.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{
+				{ID: 1, TargetType: 0, Col: float64(c) + 0.5, Row: float64(r) + 0.5},
+			}, nil)
+			sec++
+		}
+	}
+	dlOpen.ObserveFrame(openDID, t0.Add(time.Duration(sec+5)*time.Second), nil, nil)
+	base := t0.Add(time.Duration(sec+20) * time.Second)
+	for i := range 10 {
+		b := base.Add(time.Duration(i*15) * time.Second)
+		dlOpen.ObserveFrame(openDID, b, []aqara.RawTarget{{ID: 10 + i, TargetType: 0, Col: 3.5, Row: 6.5}}, nil)
+		dlOpen.ObserveFrame(openDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 10 + i, TargetType: 0, Col: 6.5, Row: 6.5}}, nil)
+		dlOpen.ObserveFrame(openDID, b.Add(5*time.Second), nil, nil)
+	}
+	if rep := dlOpen.Snapshot(openDID); len(rep.SuggestedDoors) != 0 || len(rep.Heatmap) != 0 {
+		t.Fatalf("mid-room open-floor exits must never produce doors or heatmap blocks, got %+v", rep)
+	}
+
+	// 2. Mid-room cell next to an unwalked coffee-table / couch gap that connects out to the grid border
+	// is still caught by 4-ray room enclosure and must NEVER become a door.
+	gapDID := "lumi1.gaproom00002"
+	dlGap := tracker.NewDoorLearner("")
+	defer dlGap.Close()
+	sec = 0
+	for r := 2; r <= 11; r++ {
+		for c := 2; c <= 11; c++ {
+			// Leave a 2-column unwalked channel (cols 6..7, rows 6..11) touching the bottom exterior!
+			if r >= 6 && (c == 6 || c == 7) {
+				continue
+			}
+			dlGap.ObserveFrame(gapDID, t0.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{
+				{ID: 1, TargetType: 0, Col: float64(c) + 0.5, Row: float64(r) + 0.5},
+			}, nil)
+			sec++
+		}
+	}
+	dlGap.ObserveFrame(gapDID, t0.Add(time.Duration(sec+5)*time.Second), nil, nil)
+	gapBase := t0.Add(time.Duration(sec+20) * time.Second)
+	for i := range 10 {
+		b := gapBase.Add(time.Duration(i*15) * time.Second)
+		// Walk east toward the unwalked mid-room gap at (row 7, col 5) -> projected (row 7, col 6)
+		dlGap.ObserveFrame(gapDID, b, []aqara.RawTarget{{ID: 20 + i, TargetType: 0, Col: 3.5, Row: 7.5}}, nil)
+		dlGap.ObserveFrame(gapDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 20 + i, TargetType: 0, Col: 5.5, Row: 7.5}}, nil)
+		dlGap.ObserveFrame(gapDID, b.Add(5*time.Second), nil, nil)
+	}
+	if rep := dlGap.Snapshot(gapDID); len(rep.SuggestedDoors) != 0 || len(rep.Heatmap) != 0 {
+		t.Fatalf("mid-room cell beside an unwalked gap must not become a door, got %+v", rep)
+	}
+
+	// 3. Detection zone edge facing open walked floor AND cells next to an interior Interference zone (ceiling fan)
+	// must NEVER become doors.
+	fanDID := "lumi1.fanroom00003"
+	dlFan := tracker.NewDoorLearner("")
+	defer dlFan.Close()
+	var livBlocks []int
+	for r := 1; r <= 8; r++ {
+		for c := 1; c <= 8; c++ {
+			if r == 4 && c == 4 {
+				continue
+			}
+			livBlocks = append(livBlocks, aqara.BlockID(r, c))
+		}
+	}
+	dlFan.SetZones(fanDID, []aqara.Zone{
+		{DeviceID: fanDID, RangeID: 1, Name: "LivingArea", RegionType: aqara.RegionDetection, BlockList: livBlocks},
+		{DeviceID: fanDID, RangeID: 2, Name: "Ceiling Fan", RegionType: aqara.RegionInterference, BlockList: []int{aqara.BlockID(4, 4)}},
+	})
+	// Walk open floor south of LivingArea too (rows 9..11, cols 1..8) so row 8 is mid-room!
+	sec = 0
+	for r := 9; r <= 11; r++ {
+		for c := 1; c <= 8; c++ {
+			dlFan.ObserveFrame(fanDID, t0.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{
+				{ID: 1, TargetType: 0, Col: float64(c) + 0.5, Row: float64(r) + 0.5},
+			}, nil)
+			sec++
+		}
+	}
+	dlFan.ObserveFrame(fanDID, t0.Add(time.Duration(sec+5)*time.Second), nil, nil)
+	fanBase := t0.Add(time.Duration(sec+20) * time.Second)
+	for i := range 8 {
+		b := fanBase.Add(time.Duration(i*20) * time.Second)
+		// Drop right next to ceiling fan (row 4, col 3)
+		dlFan.ObserveFrame(fanDID, b, []aqara.RawTarget{{ID: 30 + i, TargetType: 0, Col: 1.5, Row: 4.5}}, nil)
+		dlFan.ObserveFrame(fanDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 30 + i, TargetType: 0, Col: 3.5, Row: 4.5}}, nil)
+		dlFan.ObserveFrame(fanDID, b.Add(5*time.Second), nil, nil)
+		// Drop right on LivingArea's south edge facing open walked floor (row 8, col 4)
+		dlFan.ObserveFrame(fanDID, b.Add(7*time.Second), []aqara.RawTarget{{ID: 60 + i, TargetType: 0, Col: 4.5, Row: 6.5}}, nil)
+		dlFan.ObserveFrame(fanDID, b.Add(9*time.Second), []aqara.RawTarget{{ID: 60 + i, TargetType: 0, Col: 4.5, Row: 8.5}}, nil)
+		dlFan.ObserveFrame(fanDID, b.Add(12*time.Second), nil, nil)
+	}
+	if rep := dlFan.Snapshot(fanDID); len(rep.SuggestedDoors) != 0 || len(rep.Heatmap) != 0 {
+		t.Fatalf("cells next to ceiling fan or detection-zone interior edge must not become doors, got %+v", rep)
+	}
+
+	// 4. High-confidence gating: 1..4 standalone perimeter exits stay completely hidden (no heatmap blocks, no suggested doors);
+	// 5th exit crosses 75% confidence and displays ONLY the high-confidence doorway blocks.
+	confDID := "lumi1.confroom0004"
+	dlConf := tracker.NewDoorLearner("")
+	defer dlConf.Close()
+	var wallEdge []int
+	for c := range aqara.GridColumns {
+		wallEdge = append(wallEdge, aqara.BlockID(12, c))
+	}
+	dlConf.SetZones(confDID, []aqara.Zone{
+		{DeviceID: confDID, RangeID: 103, Name: "Wall", RegionType: aqara.RegionEdge, BlockList: wallEdge},
+	})
+	doorBlk := aqara.BlockID(11, 6)
+	for i := range 5 {
+		b := t0.Add(time.Duration(i*15) * time.Second)
+		dlConf.ObserveFrame(confDID, b, []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 6.5, Row: 7.5}}, nil)
+		dlConf.ObserveFrame(confDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 1 + i, TargetType: 0, Col: 6.5, Row: 11.5}}, nil)
+		dlConf.ObserveFrame(confDID, b.Add(5*time.Second), nil, nil)
+		rep := dlConf.Snapshot(confDID)
+		if i < 4 {
+			if len(rep.SuggestedDoors) != 0 || len(rep.Heatmap) != 0 {
+				t.Fatalf("walk %d should be below high-confidence threshold, got %+v", i+1, rep)
+			}
+		} else {
+			if len(rep.SuggestedDoors) != 1 || rep.SuggestedDoors[0].Confidence < 0.75 || rep.Heatmap[doorBlk] == 0 {
+				t.Fatalf("walk 5 should display high-confidence doorway at block %d, got %+v", doorBlk, rep)
+			}
+			// Every displayed heatmap block must belong to a high-confidence suggested door.
+			allowed := make(map[int]bool)
+			for _, sd := range rep.SuggestedDoors {
+				for _, blk := range sd.Blocks {
+					allowed[blk] = true
+				}
+			}
+			for blk := range rep.Heatmap {
+				if !allowed[blk] {
+					t.Fatalf("heatmap contains non-suggested low-confidence block %d: %+v", blk, rep)
+				}
+			}
+		}
+	}
+
+	// 5. Persisted mid-room hits & multi-door room:
+	// - Mid-room hits (even with huge scores) are immediately dropped on load.
+	// - A smear of 4 weak 1-exit perimeter cells (peakScore=6 < 10) is NOT displayed.
+	// - A secondary high-confidence doorway (score=28) is NOT drowned out by a busy primary door (score=280+).
+	multiPath := filepath.Join(t.TempDir(), "multi_doors.json")
+	multiDID := "lumi1.multiroom005"
+	primaryDoor := aqara.BlockID(11, 2)
+	secondaryDoor := aqara.BlockID(11, 13)
+	midRoomBad := aqara.BlockID(6, 6)
+	smear1, smear2, smear3, smear4 := aqara.BlockID(11, 6), aqara.BlockID(11, 7), aqara.BlockID(11, 8), aqara.BlockID(11, 9)
+	visitedMap := make(map[int]int)
+	for r := 2; r <= 11; r++ {
+		for c := 2; c <= 13; c++ {
+			visitedMap[aqara.BlockID(r, c)] = 20
+		}
+	}
+	seedData := map[string]any{
+		multiDID: map[string]any{
+			"exit_hits": map[int]int{
+				primaryDoor:   100, // very busy primary doorway
+				secondaryDoor: 10,  // solid secondary doorway (score 28, conf 0.88)
+				midRoomBad:    80,  // stale mid-room hits must be rejected!
+				smear1:        2,   // 4 adjacent single-exit noise cells (peakScore=6 < 10)
+				smear2:        2,
+				smear3:        2,
+				smear4:        2,
+			},
+			"visited_blocks": visitedMap,
+			"total_events":   120,
+		},
+	}
+	rawSeed, _ := json.Marshal(seedData)
+	if err := os.WriteFile(multiPath, rawSeed, 0o600); err != nil {
+		t.Fatalf("write multi seed failed: %v", err)
+	}
+	dlMulti := tracker.NewDoorLearner(multiPath)
+	defer dlMulti.Close()
+	dlMulti.SetZones(multiDID, []aqara.Zone{
+		{DeviceID: multiDID, RangeID: 103, Name: "Wall", RegionType: aqara.RegionEdge, BlockList: wallEdge},
+	})
+	multiRep := dlMulti.Snapshot(multiDID)
+	if multiRep.Heatmap[midRoomBad] != 0 {
+		t.Fatalf("persisted mid-room block %d must have 0 score, got %+v", midRoomBad, multiRep)
+	}
+	for _, sb := range []int{smear1, smear2, smear3, smear4} {
+		if multiRep.Heatmap[sb] != 0 {
+			t.Fatalf("weak single-exit smear block %d must not display as a doorway, got %+v", sb, multiRep)
+		}
+	}
+	if len(multiRep.SuggestedDoors) != 2 {
+		t.Fatalf("expected both primary and secondary high-confidence doors, got %+v", multiRep.SuggestedDoors)
+	}
+	if multiRep.Heatmap[primaryDoor] == 0 || multiRep.Heatmap[secondaryDoor] == 0 {
+		t.Fatalf("expected both primary (%d) and secondary (%d) doors in heatmap, got %+v", primaryDoor, secondaryDoor, multiRep)
+	}
+
+	// 6. L-shaped room without Edge zones: inner-wall doorway reaches high confidence while middle of both wings is rejected.
+	lDID := "lumi1.lshaped00006"
+	dlL := tracker.NewDoorLearner("")
+	defer dlL.Close()
+	sec = 0
+	for r := 2; r <= 9; r++ {
+		for c := 2; c <= 10; c++ {
+			if r <= 5 && c >= 6 {
+				continue // cutout of the L-shape
+			}
+			dlL.ObserveFrame(lDID, t0.Add(time.Duration(sec)*time.Second), []aqara.RawTarget{
+				{ID: 1, TargetType: 0, Col: float64(c) + 0.5, Row: float64(r) + 0.5},
+			}, nil)
+			sec++
+		}
+	}
+	dlL.ObserveFrame(lDID, t0.Add(time.Duration(sec+5)*time.Second), nil, nil)
+	lBase := t0.Add(time.Duration(sec+20) * time.Second)
+	for i := range 5 {
+		b := lBase.Add(time.Duration(i*15) * time.Second)
+		// Walk east toward inner vertical wall of L at (row 4, col 5) -> projects to (row 4, col 6)
+		dlL.ObserveFrame(lDID, b, []aqara.RawTarget{{ID: 10 + i, TargetType: 0, Col: 2.5, Row: 4.5}}, nil)
+		dlL.ObserveFrame(lDID, b.Add(2*time.Second), []aqara.RawTarget{{ID: 10 + i, TargetType: 0, Col: 5.5, Row: 4.5}}, nil)
+		dlL.ObserveFrame(lDID, b.Add(5*time.Second), nil, nil)
+	}
+	lRep := dlL.Snapshot(lDID)
+	if len(lRep.SuggestedDoors) != 1 || lRep.SuggestedDoors[0].Confidence < 0.75 {
+		t.Fatalf("expected L-shaped room inner-wall doorway to reach high confidence, got %+v", lRep)
+	}
 }
 
 func assertNoDoorFurnitureOverlap(t *testing.T, doors tracker.DoorReport, layout tracker.LayoutReport, explicitDoors map[int]struct{}) {

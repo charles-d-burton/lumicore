@@ -3,6 +3,16 @@
 All notable changes to **LumiCore** are documented in this file.
 *(The Home Assistant App changelog is also mirrored in [`lumicore/CHANGELOG.md`](lumicore/CHANGELOG.md) so Home Assistant Supervisor displays release notes directly in the Apps UI.)*
 
+## [0.7.8] - 2026-12-07
+
+### Fixed
+- **Strict Room-Perimeter Doorway Filtering:** `DoorLearner` now strictly requires non-explicit doorways to lie on the room's perimeter (grid border, adjacent to an `Edge` wall, or touching exterior unvisited space) and adds a 4-ray room-enclosure check across walked floor, interior obstacles, and non-border detection zones. Mid-room dropouts, cells beside unwalked sofa/table gaps, interior interference zones (e.g., ceiling fans), and persisted mid-room hits are rejected with score `0`, while perimeter doorways and L-shaped inner walls remain supported.
+- **High-Confidence-Only Suspected Door Display:** Suspected doorways and grid heatmap blocks now require high confidence (`>= 75%` and core peak score `>= 10`). `DoorReport.Heatmap` and LumiCore Studio's Door Heatmap overlay only display blocks belonging to high-confidence suggested doorways, with per-cluster fringe trimming so heavily used primary doors no longer hide secondary doorways.
+- **Perimeter-Gated Handoff & Endpoint Recording:** Cross-room entry handoff credits now wait for inward walking travel (`earlyTravel >= 1.4` blocks) and project backward to the room perimeter, and fallback endpoint hits only record on perimeter cells.
+
+### Changed
+- **Distinct Detection Zone Colors:** Assigned deterministic, high-contrast per-zone colors to detection zones in LumiCore Studio so adjacent zones are easier to distinguish on the 16×20 grid.
+
 ## [0.7.5] - 2026-12-04
 
 ### Fixed
