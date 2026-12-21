@@ -1,3 +1,11 @@
+## 0.7.9
+
+### Home Assistant Core 2026.12 / 2027.x Compatibility
+- **Eliminated HA Device Registry Deprecation Warnings:** Updated the LumiCore custom integration to resolve all three Home Assistant Core 2026.12 deprecation warnings (scheduled for removal in 2027.8, 2027.9, and 2027.12):
+  - Links child presence devices to the LumiCore Hub via `via_device_id` instead of deprecated `via_device`.
+  - Iterates `device_registry.devices` directly instead of calling deprecated `.values()`.
+  - Passes `suggested_area` directly to the `DeviceInfo` dataclass constructor instead of dict-style item assignment.
+
 ## 0.7.8
 
 ### High-Confidence Perimeter-Only Doorways & Distinct Zone Colors

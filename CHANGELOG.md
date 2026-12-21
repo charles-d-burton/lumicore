@@ -3,6 +3,14 @@
 All notable changes to **LumiCore** are documented in this file.
 *(The Home Assistant App changelog is also mirrored in [`lumicore/CHANGELOG.md`](lumicore/CHANGELOG.md) so Home Assistant Supervisor displays release notes directly in the Apps UI.)*
 
+## [0.7.9] - 2026-12-21
+
+### Fixed
+- **Home Assistant Core 2026.12 / 2027.x Deprecation Warnings:**
+  - Replaced deprecated `via_device` identifier tuple linkage with `via_device_id` on child `DeviceInfo` objects (with automatic fallback for older HA versions) by registering/resolving the parent LumiCore Hub device in `LumiCoreCoordinator.async_start()` before platforms load (HA 2027.8 removal).
+  - Replaced deprecated `dev_reg.devices.values()` mapping lookup in `coordinator.py` with direct iteration over `dev_reg.devices` (HA 2027.9 removal).
+  - Passed `suggested_area` as a `DeviceInfo(...)` constructor keyword argument instead of dict-style `dev_info["suggested_area"] = ...` assignment (HA 2027.12 removal).
+
 ## [0.7.8] - 2026-12-07
 
 ### Fixed
