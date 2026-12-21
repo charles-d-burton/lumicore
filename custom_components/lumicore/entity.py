@@ -18,6 +18,39 @@ _CATEGORY_MAP = {
     "diagnostic": EntityCategory.DIAGNOSTIC,
 }
 
+_SUPPORTS_VIA_DEVICE_ID = (
+    "via_device_id" in getattr(DeviceInfo, "__dataclass_fields__", ())
+    or "via_device_id" in getattr(DeviceInfo, "__annotations__", ())
+)
+
+
+def build_child_device_info(
+    coordinator: LumiCoreCoordinator,
+    *,
+    did: str,
+    name: str,
+    manufacturer: str,
+    model: str,
+    serial: str,
+    area: str = "",
+) -> DeviceInfo:
+    """Build DeviceInfo for a child device linked to the LumiCore Hub."""
+    dev_kwargs: dict[str, Any] = {
+        "identifiers": {(DOMAIN, did)},
+        "name": f"{name} (LumiCore)",
+        "manufacturer": manufacturer,
+        "model": model,
+        "serial_number": serial,
+    }
+    if _SUPPORTS_VIA_DEVICE_ID:
+        if coordinator.hub_device_id:
+            dev_kwargs["via_device_id"] = coordinator.hub_device_id
+    else:
+        dev_kwargs["via_device"] = (DOMAIN, f"hub_{coordinator.entry.entry_id}")
+    if area:
+        dev_kwargs["suggested_area"] = area
+    return DeviceInfo(**dev_kwargs)
+
 
 class LumiCoreBaseEntity(Entity):
     """Shared lifecycle & dispatcher subscription for LumiCore entities."""
@@ -91,17 +124,15 @@ class LumiCoreDeviceEntity(LumiCoreBaseEntity):
         if cat is not None:
             self._attr_entity_category = cat
 
-        dev_info = DeviceInfo(
-            identifiers={(DOMAIN, did)},
-            name=f"{name} (LumiCore)",
+        self._attr_device_info = build_child_device_info(
+            coordinator,
+            did=did,
+            name=name,
             manufacturer="Aqara",
             model=model,
-            serial_number=serial,
-            via_device=(DOMAIN, f"hub_{coordinator.entry.entry_id}"),
+            serial=serial,
+            area=area,
         )
-        if area:
-            dev_info["suggested_area"] = area
-        self._attr_device_info = dev_info
 
     @property
     def _device_state(self) -> dict[str, Any]:

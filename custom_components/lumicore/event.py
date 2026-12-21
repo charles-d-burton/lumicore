@@ -7,7 +7,6 @@ from typing import Any
 from homeassistant.components.event import EventEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -17,7 +16,7 @@ from .coordinator import (
     signal_devices_changed,
     signal_transition,
 )
-from .entity import LumiCoreBaseEntity, LumiCoreHubEntity
+from .entity import LumiCoreBaseEntity, LumiCoreHubEntity, build_child_device_info
 
 DOOR_EVENT_TYPES = [
     "door_zone_entered",
@@ -117,17 +116,15 @@ class LumiCoreDoorTransitionEvent(LumiCoreBaseEntity, EventEntity):
 
         self._attr_unique_id = f"{did}_door_transition"
         self._attr_name = "Door Transition"
-        dev_info = DeviceInfo(
-            identifiers={(DOMAIN, did)},
-            name=f"{name} (LumiCore)",
+        self._attr_device_info = build_child_device_info(
+            coordinator,
+            did=did,
+            name=name,
             manufacturer="Aqara" if meta.get("driver") == "fp2" else "LumiCore",
             model=model,
-            serial_number=serial,
-            via_device=(DOMAIN, f"hub_{coordinator.entry.entry_id}"),
+            serial=serial,
+            area=area,
         )
-        if area:
-            dev_info["suggested_area"] = area
-        self._attr_device_info = dev_info
 
     @property
     def available(self) -> bool:

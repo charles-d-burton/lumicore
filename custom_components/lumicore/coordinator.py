@@ -66,6 +66,7 @@ class LumiCoreCoordinator:
         self.session: aiohttp.ClientSession = async_get_clientsession(hass)
 
         self.connected: bool = False
+        self.hub_device_id: str | None = None
         self.hub: dict[str, Any] = {
             "session": {"signed_in": False},
             "occupancy_gated": True,
@@ -96,7 +97,21 @@ class LumiCoreCoordinator:
             str(d.get("name")): d for d in drivers if isinstance(d, dict) and d.get("name")
         }
 
+    def _ensure_hub_device(self) -> str:
+        """Register or fetch the parent LumiCore Hub device and store its registry ID."""
+        dev_reg = dr.async_get(self.hass)
+        hub_device = dev_reg.async_get_or_create(
+            config_entry_id=self.entry.entry_id,
+            identifiers={(DOMAIN, f"hub_{self.entry.entry_id}")},
+            name="LumiCore",
+            manufacturer="Aqara (LumiCore)",
+            model="LumiCore Aqara Platform Hub",
+        )
+        self.hub_device_id = hub_device.id
+        return hub_device.id
+
     async def async_start(self) -> None:
+        self._ensure_hub_device()
         await self.async_sync_options()
         await self.async_discover_and_register_devices()
         self._ws_task = self.hass.async_create_background_task(
@@ -193,7 +208,10 @@ class LumiCoreCoordinator:
         self._did_to_xy_targets.clear()
 
         devices_payload: list[dict[str, Any]] = []
-        for device in dev_reg.devices.values():
+        for item in dev_reg.devices:
+            device = dev_reg.async_get(item) if isinstance(item, str) else item
+            if device is None:
+                continue
             # Skip our own LumiCore devices to prevent self-discovery loops.
             if any(ident[0] == DOMAIN for ident in device.identifiers):
                 continue
